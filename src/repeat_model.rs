@@ -166,16 +166,19 @@ fn perl_mid(ini: u32, end: u32) -> u32 {
 }
 
 /// Returns the smoothed GC bin index for a given (seq_id, 0-based position).
-/// Returns None when the chromosome is unknown or the window is out of range.
+/// Returns None when the chromosome is unknown, the window is out of range, or
+/// the window has no bin (the "no A/C/G/T" sentinel `num_bins`, e.g. a repeat
+/// lying entirely in hard-masked sequence).
 pub fn get_gc_bin(
     chrom_gc_bins: &HashMap<String, Vec<u32>>,
     seq_id: &str,
     pos: u32,
     win_size: u32,
+    num_bins: usize,
 ) -> Option<u32> {
     let bins = chrom_gc_bins.get(seq_id)?;
     let win = (pos / win_size) as usize;
-    bins.get(win).copied()
+    bins.get(win).copied().filter(|&b| (b as usize) < num_bins)
 }
 
 // ---------------------------------------------------------------------------
@@ -319,7 +322,7 @@ pub fn profile_repeats(
                 }
             }
             let pos = te_pos(ini, end);
-            let gc = match get_gc_bin(chrom_gc_bins, seq_id, pos, win_size) {
+            let gc = match get_gc_bin(chrom_gc_bins, seq_id, pos, win_size, num_bins) {
                 Some(g) => g as usize,
                 None => continue,
             };
@@ -335,7 +338,7 @@ pub fn profile_repeats(
             if let Some(rd) = repdata.get(rep_id) {
                 // Perl uses the current fragment's end; default uses the span so far.
                 let pos = te_pos(rd.ini, if perl_compat { end } else { end.max(rd.end) });
-                if let Some(gc_bin) = get_gc_bin(chrom_gc_bins, rd.seq_id.as_str(), pos, win_size) {
+                if let Some(gc_bin) = get_gc_bin(chrom_gc_bins, rd.seq_id.as_str(), pos, win_size, num_bins) {
                     let outer = rd.type_fam.clone();
                     for ln in (prev_row + 1)..cur_row {
                         if let Some(Some(inner)) = row_rep_name.get(ln) {
@@ -397,7 +400,7 @@ pub fn profile_repeats(
             }
         }
         let pos = te_pos(rd.ini, if perl_compat { rd.last_end } else { rd.end });
-        let gc = match get_gc_bin(chrom_gc_bins, &rd.seq_id, pos, win_size) {
+        let gc = match get_gc_bin(chrom_gc_bins, &rd.seq_id, pos, win_size, num_bins) {
             Some(g) => g as usize,
             None => continue,
         };
@@ -501,6 +504,7 @@ pub fn profile_trf(
     te_intervals: Option<&IntervalMap>,
     gene_filter: Option<&IntervalMap>,
 ) {
+    let num_bins = model.simple_profile.len();
     let reader = crate::io::open_reader(path.as_ref());
 
     let mut last_ini: i64 = -1;
@@ -552,7 +556,7 @@ pub fn profile_trf(
             }
         }
 
-        let gc = match get_gc_bin(chrom_gc_bins, seq_id, ini, win_size) {
+        let gc = match get_gc_bin(chrom_gc_bins, seq_id, ini, win_size, num_bins) {
             Some(g) => g as usize,
             None => continue,
         };
@@ -613,4 +617,23 @@ fn reverse_complement(seq: &str) -> String {
             other => other,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A window with no A/C/G/T carries the sentinel bin `num_bins`; it must
+    /// not be returned as a usable profile index.
+    #[test]
+    fn test_get_gc_bin_skips_sentinel() {
+        let num_bins = 25;
+        let mut bins = HashMap::new();
+        bins.insert("chr1".to_string(), vec![3u32, num_bins as u32, 24]);
+        assert_eq!(get_gc_bin(&bins, "chr1", 500, 1000, num_bins), Some(3));
+        assert_eq!(get_gc_bin(&bins, "chr1", 1500, 1000, num_bins), None);
+        assert_eq!(get_gc_bin(&bins, "chr1", 2500, 1000, num_bins), Some(24));
+        assert_eq!(get_gc_bin(&bins, "chr1", 3500, 1000, num_bins), None);
+        assert_eq!(get_gc_bin(&bins, "chrX", 500, 1000, num_bins), None);
+    }
 }
