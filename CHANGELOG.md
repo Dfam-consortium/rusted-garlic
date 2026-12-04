@@ -2,7 +2,7 @@
 
 All notable changes to rusted-garlic. Validation details: `VALIDATION.md`.
 
-## [Unreleased]
+## [0.3.1] - 2026-12-03
 ### Fixed
 - `emit` no longer panics with a `-k 1` model when repeats are inserted (`--sim_frac`
   or `--te_frac` above 0): the guided transitions/transversions and insertions indexed
