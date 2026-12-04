@@ -2,6 +2,14 @@
 
 All notable changes to rusted-garlic. Validation details: `VALIDATION.md`.
 
+## [Unreleased]
+### Fixed
+- `emit` no longer panics with a `-k 1` model when repeats are inserted (`--sim_frac`
+  or `--te_frac` above 0): the guided transitions/transversions and insertions indexed
+  before the start of their k-mer context (`evolve.rs`, "index out of bounds: the len
+  is 1"). With k = 1 only the mutated or inserted base itself is scored. Output for
+  k ≥ 2 is unchanged (goldens identical).
+
 ## 0.3.0 - 2026-11-05
 ### Added
 - `emit --seed <INT>`: all randomness comes from one seeded RNG, so a run can be

@@ -168,3 +168,17 @@ fn emit_perl_compat_matches_golden() {
     check_golden("emit_perl_compat_seed1.fa", &fa);
     check_golden("emit_perl_compat_seed1.bed", &bed);
 }
+
+/// A `-k 1` model (no k-mer prefix) must survive repeat evolution: emit with
+/// simple repeats and TEs used to panic in the guided mutation operators.
+#[test]
+fn emit_kmer_size_1_with_repeats() {
+    let dir = scratch("emit_kmer_size_1_with_repeats");
+    let model = dir.join("k1.model");
+    build_with(&model, &["--kmer_size", "1"]);
+    for compat in [false, true] {
+        let (fa, bed) = emit(&model, &dir, &format!("k1{compat}"), 3, compat);
+        assert!(fa.len() > 40_000, "2 x 20 kb emitted");
+        assert!(!bed.is_empty(), "repeats were inserted");
+    }
+}

@@ -135,6 +135,29 @@ fn improves(old: &[f64], new: &[f64]) -> bool {
     old.iter().zip(new).all(|(o, n)| *o < n + 1e-15)
 }
 
+/// Whether replacing `seq[pos - 1]` with `new` is acceptable under the k-mer
+/// model (see `improves`).  Two k-mers are scored: the one ending at the
+/// mutated base, `seq[pos-k..pos]`, and the one ending at the next base,
+/// `seq[pos-k+1..=pos]`, which holds the mutated base at index k-2.  With
+/// k = 1 the second does not contain the mutated base, so only the first is
+/// scored.  Requires `kmer_size <= pos < seq.len()`.
+fn substitution_improves(seq: &[u8], pos: usize, new: u8, gc_bin: usize, model: &SeqModel) -> bool {
+    let k = model.kmer_size;
+    let pre_old = &seq[pos - k..pos];
+    let mut pre_new = pre_old.to_vec();
+    pre_new[k - 1] = new;
+    let mut old_f = vec![kmer_freq(model, gc_bin, pre_old)];
+    let mut new_f = vec![kmer_freq(model, gc_bin, &pre_new)];
+    if k >= 2 {
+        let post_old = &seq[pos - k + 1..pos + 1];
+        let mut post_new = post_old.to_vec();
+        post_new[k - 2] = new;
+        old_f.push(kmer_freq(model, gc_bin, post_old));
+        new_f.push(kmer_freq(model, gc_bin, &post_new));
+    }
+    improves(&old_f, &new_f)
+}
+
 /// Apply up to `n` A↔G / T↔C transitions to `seq`.
 ///
 /// Each candidate position is accepted only when neither k-mer the transition
@@ -171,17 +194,7 @@ fn add_transitions(
         };
 
         if eval < MUT_CYCLES {
-            // pre context: kmer ending at pos-1
-            let pre_old = &seq[pos - kmer_size..pos];
-            let mut pre_new = pre_old.to_vec();
-            pre_new[kmer_size - 1] = new;
-            // post context: kmer starting at pos-(kmer_size-1), including seq[pos]
-            let post_old = &seq[pos - kmer_size + 1..pos + 1];
-            let mut post_new = post_old.to_vec();
-            post_new[kmer_size - 2] = new; // mutation is at index kmer_size-2 in post slice
-            let old_f = [kmer_freq(model, gc_bin, pre_old), kmer_freq(model, gc_bin, post_old)];
-            let new_f = [kmer_freq(model, gc_bin, &pre_new), kmer_freq(model, gc_bin, &post_new)];
-            if !improves(&old_f, &new_f) {
+            if !substitution_improves(seq, pos, new, gc_bin, model) {
                 continue;
             }
         }
@@ -220,15 +233,7 @@ fn add_transversions(
         };
 
         if eval < MUT_CYCLES {
-            let pre_old = &seq[pos - kmer_size..pos];
-            let mut pre_new = pre_old.to_vec();
-            pre_new[kmer_size - 1] = new;
-            let post_old = &seq[pos - kmer_size + 1..pos + 1];
-            let mut post_new = post_old.to_vec();
-            post_new[kmer_size - 2] = new;
-            let old_f = [kmer_freq(model, gc_bin, pre_old), kmer_freq(model, gc_bin, post_old)];
-            let new_f = [kmer_freq(model, gc_bin, &pre_new), kmer_freq(model, gc_bin, &post_new)];
-            if !improves(&old_f, &new_f) {
+            if !substitution_improves(seq, pos, new, gc_bin, model) {
                 continue;
             }
         }
@@ -358,10 +363,12 @@ fn add_insertions(
             p = q;
         }
 
-        // Downstream acceptance: seed[1..] + chosen + post
-        let mut downstream: Vec<u8> = seed[1..].to_vec();
+        // Downstream acceptance: the k-mer ending at post, i.e. the last k
+        // bases of seed + chosen + post (just `post` when k = 1, seed empty).
+        let mut downstream: Vec<u8> = seed.to_vec();
         downstream.push(chosen);
         downstream.push(post);
+        downstream.remove(0);
         if dice < kmer_freq(model, gc_bin, &downstream) + 1e-15 {
             continue;
         }
@@ -1064,6 +1071,48 @@ mod tests {
             let mut seq: Vec<u8> = b"AC".repeat(100);
             assert_eq!(mutate_guided(add_deletions, &mut seq, 5, 0, &worse, &mut rng(6), perl_compat), 5);
             assert_eq!(seq.len(), 200);
+        }
+    }
+
+    /// With k = 1 there is no prefix: each k-mer is a single base, so only the
+    /// mutated/inserted base itself is scored.  The operators must not index
+    /// before the start of their context slices (they used to panic).
+    #[test]
+    fn test_operators_with_kmer_size_1() {
+        let json = serde_json::json!({
+            "model_version": MODEL_FORMAT_VERSION,
+            "a_count": 0, "c_count": 0, "g_count": 0, "t_count": 0, "n_count": 0,
+            "source_sequence_size": 1000, "win_size": 100, "kmer_size": 1,
+            "gc_ranges": [{"start": 0, "end": 1000, "count": 10}],
+            "gc_trans": [[1.0]], "gc_trans_counts": [[9.0]], "gc_kmer_totals": [100.0],
+            "gc_binned_kmer_flank_freqs": [BTreeMap::from([(String::new(), [0.7, 0.1, 0.1, 0.1])])],
+            "repeat_model": null,
+        });
+        let m = SeqModel::from_json(&json.to_string()).unwrap();
+
+        // G->A makes the base more likely (0.1 -> 0.7): applied.
+        let mut seq = vec![b'G'; 200];
+        assert_eq!(add_transitions(&mut seq, 20, 0, &m, &mut rng(2), 0, false), 0);
+        assert_eq!((count(&seq, b'A'), count(&seq, b'G')), (20, 180));
+        // A->G makes it less likely: rejected in every round.
+        let mut seq = vec![b'A'; 200];
+        assert_eq!(mutate_guided(add_transitions, &mut seq, 5, 0, &m, &mut rng(2), false), 5);
+        assert_eq!(seq, vec![b'A'; 200]);
+        // T->A is likewise favoured, A->T is not.
+        let mut seq = vec![b'T'; 200];
+        assert_eq!(add_transversions(&mut seq, 20, 0, &m, &mut rng(3), 0, false), 0);
+        assert_eq!(count(&seq, b'A'), 20);
+        let mut seq = vec![b'A'; 200];
+        assert_eq!(mutate_guided(add_transversions, &mut seq, 5, 0, &m, &mut rng(3), false), 5);
+
+        for perl_compat in [false, true] {
+            let mut seq = vec![b'G'; 200];
+            add_insertions(&mut seq, 10, 0, &m, &mut rng(5), perl_compat);
+            assert_eq!(seq.len(), 210, "perl_compat={perl_compat}");
+            // Deleting a G next to a G is neutral, so accepted.
+            let mut seq = vec![b'G'; 200];
+            assert_eq!(mutate_guided(add_deletions, &mut seq, 10, 0, &m, &mut rng(6), perl_compat), 0);
+            assert_eq!(seq.len(), 190);
         }
     }
 
