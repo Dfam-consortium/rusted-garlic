@@ -4,7 +4,7 @@ authors = ["Robert Hubley"]
 description = "Generate realistic artificial DNA sequences"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/Dfam-consortium/rusted-garlic"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
