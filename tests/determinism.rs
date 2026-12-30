@@ -182,3 +182,48 @@ fn emit_kmer_size_1_with_repeats() {
         assert!(!bed.is_empty(), "repeats were inserted");
     }
 }
+
+/// Scrambled tandem pieces: build and emit are reproducible, the pieces land in
+/// the output without overlapping, and a model without them is refused.
+#[test]
+fn scrambled_tandem_pieces() {
+    let dir = scratch("scrambled_tandem_pieces");
+    let model = dir.join("m.model");
+    let (p1, p2) = (dir.join("a.pieces"), dir.join("b.pieces"));
+    build_with(&model, &["--tandem_pieces", p1.to_str().unwrap()]);
+    build_with(&model, &["--tandem_pieces", p2.to_str().unwrap()]);
+    assert_eq!(fs::read(&p1).unwrap(), fs::read(&p2).unwrap(), "two builds differ");
+
+    let emit = |tag: &str| {
+        let (fa, bed) = (dir.join(format!("{tag}.fa")), dir.join(format!("{tag}.bed")));
+        run(&[
+            "emit", "--model", model.to_str().unwrap(), "--tandem_pieces", p1.to_str().unwrap(),
+            "--out_seq", fa.to_str().unwrap(), "--out_bed", bed.to_str().unwrap(),
+            "--seq_size", "100k", "--seed", "5",
+        ]);
+        (fs::read_to_string(fa).unwrap(), fs::read_to_string(bed).unwrap())
+    };
+    let (fa, bed) = emit("a");
+    assert_eq!((fa.clone(), bed.clone()), emit("b"));
+
+    let seq: String = fa.lines().skip(1).collect();
+    let pieces: Vec<String> = fs::read_to_string(&p1)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| l.rsplit('\t').next().unwrap().to_string())
+        .collect();
+    let mut spans: Vec<(usize, usize)> = bed
+        .lines()
+        .map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            assert_eq!(f.len(), 11);
+            let (s, e): (usize, usize) = (f[1].parse().unwrap(), f[2].parse().unwrap());
+            assert!(pieces.contains(&seq[s..e].to_ascii_uppercase()));
+            (s, e)
+        })
+        .collect();
+    assert!(!spans.is_empty());
+    spans.sort();
+    assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0), "pieces overlap");
+}

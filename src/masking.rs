@@ -24,14 +24,24 @@ impl MaskSet {
         for (chrom, mut ivs) in map {
             let entry = self.intervals.entry(chrom).or_default();
             entry.append(&mut ivs);
+            // Re-sort and merge what changed so cursor invariants hold.
+            crate::io::sort_and_merge_intervals(entry);
         }
-        // Re-sort and merge after every addition so cursor invariants hold.
-        crate::io::sort_and_merge(&mut self.intervals);
+    }
+
+    /// Merge a copy of another MaskSet's intervals into this one.
+    pub fn add_from(&mut self, other: &MaskSet) {
+        self.add(other.intervals.clone());
     }
 
     /// Return the total number of masked intervals across all chromosomes.
     pub fn interval_count(&self) -> usize {
         self.intervals.values().map(|v| v.len()).sum()
+    }
+
+    /// Names of all sequences that have at least one interval list.
+    pub fn seq_names(&self) -> impl Iterator<Item = &str> {
+        self.intervals.keys().map(|k| k.as_str())
     }
 
     /// Obtain a forward-only cursor for the given chromosome.

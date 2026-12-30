@@ -33,6 +33,8 @@ pub struct InsertRecord {
     pub family: String,
     /// Strand: '+' or '-'.
     pub strand: char,
+    /// Further tab-led BED columns (scrambled tandem pieces), else empty.
+    pub extra: String,
 }
 
 /// Options for repeat evolution.
@@ -686,12 +688,22 @@ pub fn evolve_simple(
     let n_ins = n_id - n_del;
 
     let n_sit = n_sit - add_cpg_transitions(&mut seq, n_sit, opts.effective_cpg_rate(), rng);
-    mutate_guided(add_transitions, &mut seq, n_sit, gc_bin, model, rng, perl_compat);
-    mutate_guided(add_transversions, &mut seq, n_ver, gc_bin, model, rng, perl_compat);
+    // Substitutions and deletions skip the k-mer acceptance test (by default):
+    // inside a tandem repeat the background model, built with repeats masked,
+    // rejects so many that the profiled divergence is not reached.
+    let point = |op: MutationOp<_>, seq: &mut Vec<u8>, n: usize, rng: &mut _| {
+        if perl_compat {
+            mutate_guided(op, seq, n, gc_bin, model, rng, perl_compat);
+        } else {
+            op(seq, n, gc_bin, model, rng, MUT_CYCLES, perl_compat);
+        }
+    };
+    point(add_transitions, &mut seq, n_sit, rng);
+    point(add_transversions, &mut seq, n_ver, rng);
     if n_ins > 0 {
         add_insertions(&mut seq, n_ins, gc_bin, model, rng, perl_compat);
     }
-    mutate_guided(add_deletions, &mut seq, n_del, gc_bin, model, rng, perl_compat);
+    point(add_deletions, &mut seq, n_del, rng);
 
     Some((seq, strand))
 }
@@ -790,6 +802,7 @@ pub fn insert_te_repeats(
             name: rep.name.clone(),
             family: rep.family.clone(),
             strand,
+            extra: String::new(),
         });
         repeat_bases += ins_len;
         tot_try = 0;
@@ -797,16 +810,138 @@ pub fn insert_te_repeats(
     records
 }
 
-/// Insert simple/tandem repeats into `seq` until `sim_frac` percent is covered.
+/// The windows of the generated sequence by GC bin, and for each bin below
+/// `num_bins` the nearest one that has windows.  `None` if there are none.
+pub(crate) fn windows_by_bin(
+    gc_bins: &[u32],
+    num_bins: usize,
+    win: usize,
+    seq_len: usize,
+) -> Option<(Vec<Vec<usize>>, Vec<usize>)> {
+    let used = &gc_bins[..gc_bins.len().min((seq_len + win - 1) / win)];
+    let all = used.iter().map(|&b| b as usize + 1).max()?.max(num_bins);
+    let mut windows: Vec<Vec<usize>> = vec![Vec::new(); all];
+    for (w, &b) in used.iter().enumerate() {
+        windows[b as usize].push(w);
+    }
+    let nearest = (0..num_bins)
+        .map(|b| (0..all).filter(|&c| !windows[c].is_empty()).min_by_key(|&c| c.abs_diff(b)))
+        .collect::<Option<Vec<_>>>()?;
+    Some((windows, nearest))
+}
+
+/// Positions taken by inserted repeats, as disjoint intervals start -> end.
+pub(crate) struct Occupied(std::collections::BTreeMap<usize, usize>);
+
+impl Occupied {
+    /// `records` may overlap (nested TEs).
+    pub(crate) fn new(records: &[InsertRecord]) -> Self {
+        let mut spans: Vec<(usize, usize)> = records.iter().map(|r| (r.start, r.end)).collect();
+        spans.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+        for (s, e) in spans {
+            match merged.last_mut() {
+                Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                _ => merged.push((s, e)),
+            }
+        }
+        Occupied(merged.into_iter().collect())
+    }
+
+    pub(crate) fn is_free(&self, start: usize, end: usize) -> bool {
+        self.0.range(..end).next_back().map_or(true, |(_, &e)| e <= start)
+    }
+
+    /// Take a free interval.
+    pub(crate) fn add(&mut self, start: usize, end: usize) {
+        self.0.insert(start, end);
+    }
+}
+
+/// Default simple-repeat placement: a record is drawn uniformly from all
+/// profiled ones, so every genomic repeat is equally likely to be imitated, and
+/// is then placed at a free position in a window of its GC bin (the nearest bin
+/// present if the sequence has none).  Drawing the position first, as GARLIC 1.4
+/// does, gives each bin insertions in proportion to its share of the sequence
+/// however many repeats it holds.
+fn insert_record_first(
+    seq: &mut [u8],
+    gc_bins: &[u32],
+    repeat_model: &RepeatModel,
+    seq_model: &SeqModel,
+    occupied: &[InsertRecord],
+    target_frac: f64,
+    soft_mask: bool,
+    rng: &mut impl Rng,
+    opts: EvolveOpts,
+) -> Vec<InsertRecord> {
+    const PLACE_TRIES: usize = 50;
+    let mut records = Vec::new();
+    let profile = &repeat_model.simple_profile;
+    // Cumulative record counts per bin: a flat index over all records.
+    let cum: Vec<usize> = profile.iter().scan(0, |n, b| { *n += b.len(); Some(*n) }).collect();
+    let total = cum.last().copied().unwrap_or(0);
+    let win = seq_model.win_size;
+    let Some((windows, nearest)) = windows_by_bin(gc_bins, profile.len(), win, seq.len()) else {
+        return records;
+    };
+    if total == 0 {
+        return records;
+    }
+    let mut taken = Occupied::new(occupied);
+    let mut repeat_bases = 0usize;
+    let mut tot_try = 0usize;
+    while 100.0 * (repeat_bases as f64) / (seq.len() as f64) < target_frac {
+        tot_try += 1;
+        if tot_try >= INS_CYCLES {
+            break;
+        }
+        let r = rng.gen_range(0..total);
+        let bin = cum.partition_point(|&c| c <= r);
+        let sim = &profile[bin][r + profile[bin].len() - cum[bin]];
+        let (evolved, strand) = match evolve_simple(sim, bin, seq_model, rng, opts) {
+            Some(pair) if pair.0.len() >= 10 => pair,
+            _ => continue,
+        };
+        let wins = &windows[nearest[bin]];
+        let place = (0..PLACE_TRIES).find_map(|_| {
+            let pos = wins[rng.gen_range(0..wins.len())] * win + rng.gen_range(0..win);
+            let end = pos + evolved.len();
+            (end <= seq.len() && taken.is_free(pos, end)).then_some(pos)
+        });
+        let Some(pos) = place else { continue };
+        let end = pos + evolved.len();
+        taken.add(pos, end);
+        for (dst, b) in seq[pos..end].iter_mut().zip(&evolved) {
+            *dst = if soft_mask { b.to_ascii_lowercase() } else { b.to_ascii_uppercase() };
+        }
+        records.push(InsertRecord {
+            start: pos,
+            end,
+            name: sim.consensus.clone(),
+            family: "Simple_repeat".to_string(),
+            strand,
+            extra: String::new(),
+        });
+        repeat_bases += evolved.len();
+        tot_try = 0;
+    }
+    records
+}
+
+/// Insert simple/tandem repeats into `seq` until `sim_frac` percent is covered,
+/// not overlapping the `occupied` records.
 ///
 /// When `soft_mask` is true, inserted sequences are lower-cased (Perl default).
 /// Returns a record for each successful insertion (for BED output).
-/// Mirrors Perl's `insertLowComplex`.
+/// With `perl_compat` this mirrors Perl's `insertLowComplex` (position first);
+/// otherwise see `insert_record_first`.
 pub fn insert_simple_repeats(
     seq: &mut Vec<u8>,
     gc_bins: &[u32],
     repeat_model: &RepeatModel,
     seq_model: &SeqModel,
+    occupied: &[InsertRecord],
     sim_frac: Option<f64>,
     soft_mask: bool,
     rng: &mut impl Rng,
@@ -814,6 +949,11 @@ pub fn insert_simple_repeats(
 ) -> Vec<InsertRecord> {
     let target_frac = sim_frac.unwrap_or_else(|| rng.gen_range(0.0f64..2.0));
     log::info!("  => inserting {:.1}% low complexity sequences", target_frac);
+
+    if !opts.perl_compat {
+        return insert_record_first(seq, gc_bins, repeat_model, seq_model, occupied, target_frac,
+                                   soft_mask, rng, opts);
+    }
 
     let mut records: Vec<InsertRecord> = Vec::new();
     let mut repeat_bases: usize = 0;
@@ -878,6 +1018,7 @@ pub fn insert_simple_repeats(
             name: sim.consensus.clone(),
             family: "Simple_repeat".to_string(),
             strand,
+            extra: String::new(),
         });
         repeat_bases += ins_len;
         tot_try = 0;
@@ -1274,7 +1415,7 @@ mod tests {
         let mut rm = RepeatModel::new(1);
         rm.simple_profile[0].push(simple("CAG", 9.0));
         let mut seq: Vec<u8> = b"ACGT".repeat(2500);
-        let recs = insert_simple_repeats(&mut seq, &vec![0u32; 100], &rm, &m, Some(5.0), true, &mut rng(8), PLAIN);
+        let recs = insert_simple_repeats(&mut seq, &vec![0u32; 100], &rm, &m, &[], Some(5.0), true, &mut rng(8), PLAIN);
         let covered: usize = recs.iter().map(|r| r.end - r.start).sum();
         assert!(covered >= 500);
         assert!(recs.iter().all(|r| r.end - r.start == 30 && r.family == "Simple_repeat"));

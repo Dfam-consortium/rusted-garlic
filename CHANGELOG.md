@@ -2,6 +2,73 @@
 
 All notable changes to rusted-garlic. Validation details: `VALIDATION.md`.
 
+## [0.4.0] — 2026-12-30
+### Changed (default output differs; `--perl_compat` output is unchanged)
+- Imitated tandem repeats reach their profiled divergence: substitutions and
+  deletions are no longer filtered by the k-mer acceptance test.
+- Imitated tandem repeats are placed record first: drawn uniformly, then put in
+  a window of their GC bin, never overlapping another insert (also with
+  `--no_soft_mask`).
+- A tandem repeat's GC bin comes from the nearest flanking windows that are not
+  mostly tandem repeat (models built from tandem annotations differ; rebuild).
+- TRF records are redundant only when they overlap by half of the shorter one.
+### Added
+- Scrambled real tandem repeats as an alternative to imitated ones:
+  `build --tandem_pieces FILE` and `emit --tandem_pieces FILE` (README,
+  "Scrambled tandem repeats").  Defaults: `--join_gap 20`, `--piece_flank 60`,
+  `--max_real 25`; `emit` inserts the stretches' share of the source genome's
+  non-N bases (imitated repeats still default to a random 0–2 % per sequence).
+  The pieces file format is version 1, and each BED line of a piece has five
+  more columns.
+- `--tandem_annot` reads ULTRA / ultra-rs TSV, JSON, BED and BPAF output as
+  well as TRF BED.  BPAF (recommended) gives each sub-repeat of a split call
+  its own unit and divergence.  New dependency: `bpaf-format`.
+### Changed
+- `build` is about 10× faster on sequence scanning (human chr22: 4.7 s → 0.4 s at k = 4,
+  14.3 s → 0.8 s at k = 8). K-mers are counted as 2-bit integers in a dense table and
+  both FASTA passes share one scanner (`io::fasta::scan`). Models are byte-identical to
+  0.3.1 (chr22 with and without annotations, `--perl_compat`, k = 1/4/8, gzip input,
+  goldens).
+- `build` no longer prints the k-mer and GC-transition tables to stdout by default; pass
+  `--print_tables` to get them (output unchanged). The sequence stats and GC bin summary
+  are still printed.
+- TE profiling keeps numeric fields and interned repeat types instead of building and
+  re-parsing a text label per row.
+- `emit` checks the model version without building a second in-memory copy of the model
+  file; `build` streams the model to disk.
+- `build` reads each annotation file once: TE and tandem repeat intervals are collected
+  for the k-mer mask while the repeats are profiled (profiling now runs between the two
+  FASTA passes). `ModelConfig::mask` holds only additional intervals such as genes; the
+  intervals of `te_annot_file` and `tandem_annot_file` are always masked.
+- `emit` generates the base sequence about 2.5× faster (200 Mb: 11.5 s → 4.3 s) by
+  indexing the next-base samplers with an integer k-mer prefix. Output for a given seed
+  is unchanged.
+
+### Fixed
+- TE names or families containing `:` or `;` (e.g. `Chr1:123..456_LTR`) no longer
+  corrupt the profiled record.
+- `rep_id` is now matched within a sequence. Ids that restart on every sequence (e.g.
+  concatenated per-chromosome RepeatMasker runs) were joined across sequences, and every
+  repeat in between counted as a nested insert.
+- The tandem-repeat overlap rule is reset at each new sequence; the first repeat of a
+  sequence could be dropped, or replace the last repeat of the previous sequence.
+- FASTA headers: a `>` that is not at the start of a line no longer starts a new
+  sequence, and CRLF files no longer get a carriage return in the sequence name (which
+  silently disabled masking and repeat profiling).
+- Duplicate sequence names: k-mers of every copy are counted with that copy's own GC
+  bins (a warning is logged; annotations apply to the first copy).
+- TE annotation rows with unparsable coordinates or `end <= start` are skipped with a
+  warning instead of being read as position 0.
+- `--kmer_size` (1–10), `--win_size` (≥ k-mer size) and `--num_gc_bins` (≥ 1) are
+  validated; `--win_size 0` used to exhaust memory and `--num_gc_bins 0` panicked.
+- Sequences longer than 4,294,967,295 bp are rejected with an error instead of silently
+  wrapping 32-bit positions.
+- A missing or unreadable model file is reported as an error rather than a panic.
+
+### Added
+- Warning when annotation files name sequences that are not in the FASTA (`1` vs
+  `chr1`), since such annotations mask and profile nothing.
+
 ## [0.3.1] - 2026-12-03
 ### Fixed
 - `emit` no longer panics with a `-k 1` model when repeats are inserted (`--sim_frac`

@@ -66,6 +66,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bpaf-format"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfa1afab53d445aac7b1764ac508d4e38f11e48d7412c4b2932611b59db29d36"
+dependencies = [
+ "rusted-zstd",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -323,8 +332,9 @@ checksum = "dc897dd8d9e8bd1ed8cdad82b5966c3e0ecae09fb1907d58efaa013543185d0a"
 
 [[package]]
 name = "rusted-garlic"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
+ "bpaf-format",
  "clap",
  "env_logger",
  "flate2",
@@ -334,6 +344,12 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "rusted-zstd"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19318484b9a84e0f0d6a118c3efd15c2ee796cda283a875bcecf2dc2f9eb0b4f"
 
 [[package]]
 name = "ryu"
@@ -428,7 +444,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

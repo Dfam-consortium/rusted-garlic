@@ -10,7 +10,7 @@ type: software
 authors:
   - family-names: Hubley
     given-names: R.
-version: 0.3.0
+version: 0.4.0
 license: GPL-3.0-or-later
 repository-code: "https://github.com/Dfam-consortium/rusted-garlic"
 preferred-citation:

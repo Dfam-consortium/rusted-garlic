@@ -2,19 +2,19 @@ use rand::distributions::WeightedIndex;
 use rand::prelude::*;
 use std::cmp;
 use std::collections::{BTreeMap, HashMap};
-use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Read;
 use std::io::Write;
-use std::io::{BufReader, ErrorKind};
 use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use std::error::Error;
 
-use crate::masking::MaskSet;
+use crate::io::fasta::{self, FastaSink};
+use crate::masking::{MaskCursor, MaskSet};
 use crate::repeat_model::{profile_repeats, profile_trf, RepeatModel};
+use crate::scrambled::{self, PieceConfig, PieceDeck};
 use crate::evolve::{insert_te_repeats, insert_simple_repeats, InsertRecord};
 
 /// Equal-population GC bin cuts (per mille), as GARLIC 1.4 `calcBinGC`.
@@ -128,6 +128,8 @@ pub struct EmitConfig<'a> {
     /// Transition rate at CpG sites relative to other sites in evolved repeats
     /// (1 = none).  Ignored with `perl_compat`.
     pub cpg_rate: f64,
+    /// Scrambled real tandem repeats to insert instead of imitated ones.
+    pub tandem_pieces: Option<&'a std::cell::RefCell<PieceDeck>>,
 }
 
 impl EmitConfig<'_> {
@@ -140,11 +142,12 @@ impl EmitConfig<'_> {
 /// repeat profiling.  All fields are optional — omit the whole struct (pass
 /// `None`) to get the same behaviour as the original unmasked model build.
 pub struct ModelConfig<'a> {
-    /// Annotation-based mask applied during k-mer counting (Pass 2).
+    /// Intervals to mask during k-mer counting (Pass 2), in addition to those
+    /// of `te_annot_file` and `tandem_annot_file` (e.g. genes).
     pub mask: Option<&'a MaskSet>,
-    /// 12-column TE annotation TSV for TE repeat profiling.
+    /// 12-column TE annotation TSV: profiled, and its intervals masked.
     pub te_annot_file: Option<&'a std::path::Path>,
-    /// UCSC TRF BED file for simple/tandem repeat profiling.
+    /// UCSC TRF BED file of simple/tandem repeats: profiled, and its intervals masked.
     pub tandem_annot_file: Option<&'a std::path::Path>,
     /// Gene intervals (body or exon) used as a profiling filter:
     /// TEs / tandem repeats overlapping these regions are excluded from profiles.
@@ -161,6 +164,11 @@ pub struct ModelConfig<'a> {
     /// Reproduce GARLIC 1.4 GC binning (`calcBinGC`/`classGC`) and TE bin
     /// positions exactly, for comparison with the Perl version.  Off by default.
     pub perl_compat: bool,
+    /// Also write the k-mer and GC-transition tables to stdout, in the layout
+    /// of the GARLIC 1.4 data files.  Off by default.
+    pub print_tables: bool,
+    /// Also write scrambled tandem-repeat pieces (needs `tandem_annot_file`).
+    pub tandem_pieces: Option<&'a PieceConfig>,
 }
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
@@ -248,20 +256,22 @@ impl SeqModel {
         out
     }
 
+    /// The GC ranges as one string: a pieces file must come from a model with
+    /// the same classes.
+    pub fn gc_ranges_key(&self) -> String {
+        self.gc_ranges
+            .iter()
+            .map(|r| format!("{}-{}:{}", r.start, r.end, r.count))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
     pub fn from_file(path: impl AsRef<Path>) -> Result<SeqModel, Box<dyn Error>> {
-        // Open the json file
-        let mut file_content = match File::open(path) {
-            Ok(file) => file,
-            Err(_) => panic!("Could not read the json file"),
-        };
-
-        // Transform content of the file into a string
+        let path = path.as_ref();
         let mut contents = String::new();
-        match file_content.read_to_string(&mut contents) {
-            Ok(_) => {}
-            Err(err) => panic!("Could not deserialize the file, error code: {}", err),
-        };
-
+        File::open(path)
+            .and_then(|mut f| f.read_to_string(&mut contents))
+            .map_err(|e| format!("cannot read {:?}: {}", path, e))?;
         SeqModel::from_json(&contents)
     }
 
@@ -269,9 +279,14 @@ impl SeqModel {
     /// The version is checked before full deserialization so that older models
     /// get a clear "rebuild" message rather than a missing-field error.
     pub fn from_json(contents: &str) -> Result<SeqModel, Box<dyn Error>> {
-        let value: serde_json::Value = serde_json::from_str(contents)?;
-        let version = value.get("model_version").and_then(|v| v.as_u64()).unwrap_or(0);
-        if version != MODEL_FORMAT_VERSION as u64 {
+        // Reads `model_version` only; every other field is skipped unparsed.
+        #[derive(Deserialize)]
+        struct VersionProbe {
+            #[serde(default)]
+            model_version: u32,
+        }
+        let version = serde_json::from_str::<VersionProbe>(contents)?.model_version;
+        if version != MODEL_FORMAT_VERSION {
             return Err(format!(
                 "model format version {} is not supported (expected {}); \
                  rebuild the model with this version of rusted-garlic",
@@ -279,14 +294,16 @@ impl SeqModel {
             )
             .into());
         }
-        Ok(serde_json::from_value(value)?)
+        Ok(serde_json::from_str(contents)?)
     }
 
     pub fn to_file(&self, path: impl AsRef<Path>) {
-        // Open the json file
-        let mut f = File::create(path).expect("Unable to create file");
-        let json = serde_json::to_string(&self).expect("Serialization failed");
-        write!(f, "{}", json).expect("Unable to write model file");
+        let path = path.as_ref();
+        let file = File::create(path)
+            .unwrap_or_else(|e| panic!("Unable to create model file {:?}: {}", path, e));
+        let mut writer = std::io::BufWriter::new(file);
+        serde_json::to_writer(&mut writer, &self).expect("Unable to write model file");
+        writer.flush().expect("Unable to write model file");
     }
 
     pub fn print_json(&self) {
@@ -328,17 +345,19 @@ impl SeqModel {
         emit_cfg: Option<&EmitConfig>,
         rng: &mut impl Rng,
     ) -> (String, Vec<InsertRecord>) {
-        // Build weighted samplers from the stored kmer frequencies.
-        let mut gc_kmer_prefix_weights: Vec<HashMap<String, WeightedIndex<f64>>> = Vec::new();
-        for _v in self.gc_ranges.iter() {
-            gc_kmer_prefix_weights.push(HashMap::new());
-        }
+        // Weighted samplers for the next base, indexed by GC bin and by the
+        // preceding (k-1)-mer packed two bits per base (first base highest).
+        let k1 = self.kmer_size - 1;
+        let num_prefixes = 1usize << (2 * k1);
+        let prefix_mask = num_prefixes - 1;
+        let mut next_base: Vec<Vec<Option<WeightedIndex<f64>>>> =
+            self.gc_ranges.iter().map(|_| vec![None; num_prefixes]).collect();
         for (gc_idx, gc_bin) in self.gc_binned_kmer_flank_freqs.iter().enumerate() {
             for (kmer_prefix, kmer_suffix_freqs) in gc_bin.iter() {
-                gc_kmer_prefix_weights[gc_idx].insert(
-                    kmer_prefix.clone(),
-                    WeightedIndex::new(kmer_suffix_freqs).unwrap(),
-                );
+                let code = prefix_code(kmer_prefix.as_bytes())
+                    .filter(|_| kmer_prefix.len() == k1)
+                    .expect("invalid kmer prefix in model");
+                next_base[gc_idx][code] = Some(WeightedIndex::new(kmer_suffix_freqs).unwrap());
             }
         }
 
@@ -362,12 +381,12 @@ impl SeqModel {
         let mut gc_bins: Vec<u32> = Vec::new();
         gc_bins.push(current_gc_bin as u32); // window 0
 
-        // Seed with a random (k-1)-mer prefix from the starting bin (Perl's $fseed).
-        // Sorted: HashMap order varies between runs and would defeat a fixed seed.
-        let mut prefixes: Vec<&String> = gc_kmer_prefix_weights[current_gc_bin].keys().collect();
-        prefixes.sort();
-        let seed_prefix = prefixes[rng.gen_range(0..prefixes.len())].clone();
+        // Seed with a random (k-1)-mer prefix from the starting bin (Perl's $fseed),
+        // drawn from the prefixes in sorted order (the BTreeMap's own order).
+        let prefixes = &self.gc_binned_kmer_flank_freqs[current_gc_bin];
+        let seed_prefix = prefixes.keys().nth(rng.gen_range(0..prefixes.len())).unwrap();
         out_bytes.extend_from_slice(seed_prefix.as_bytes());
+        let mut code = prefix_code(seed_prefix.as_bytes()).expect("invalid kmer prefix in model");
 
         let perl_compat = emit_cfg.map_or(false, |c| c.perl_compat);
         if perl_compat {
@@ -378,21 +397,20 @@ impl SeqModel {
             // pos/win_size, and checkSeqSize pads the shortfall by copying a
             // random internal segment onto the end.
             gc_bins.clear();
-            let k1 = self.kmer_size - 1;
             let w = self.win_size - self.kmer_size + 1;
             let mut i = out_bytes.len();
             while i <= bp_to_gen + 100 {
                 gc_bins.push(current_gc_bin as u32);
-                let mut s: Vec<u8> = out_bytes[out_bytes.len() - k1..].to_vec();
-                while s.len() <= w {
-                    let km = std::str::from_utf8(&s[s.len() - k1..]).unwrap();
-                    let nextbase = gc_kmer_prefix_weights[current_gc_bin]
-                        .get(km)
+                // The window restarts from the last k-1 bases, which `code` holds.
+                out_bytes.extend_from_within(out_bytes.len() - k1..);
+                for _ in k1..=w {
+                    let nextbase = next_base[current_gc_bin][code]
+                        .as_ref()
                         .expect("missing kmer prefix in model")
                         .sample(rng);
-                    s.push(b"ACGT"[nextbase]);
+                    out_bytes.push(b"ACGT"[nextbase]);
+                    code = ((code << 2) | nextbase) & prefix_mask;
                 }
-                out_bytes.extend_from_slice(&s);
                 current_gc_bin = gc_to_gc_weights[current_gc_bin].sample(rng);
                 i += self.win_size;
             }
@@ -405,23 +423,13 @@ impl SeqModel {
                 out_bytes.extend(patch);
             }
         } else {
-            let mut km = seed_prefix;
-
             while out_bytes.len() < bp_to_gen {
-                let nextbase = gc_kmer_prefix_weights[current_gc_bin]
-                    .get(&km)
+                let nextbase = next_base[current_gc_bin][code]
+                    .as_ref()
                     .expect("missing kmer prefix in model")
                     .sample(rng);
-                let b: u8 = match nextbase {
-                    0 => b'A',
-                    1 => b'C',
-                    2 => b'G',
-                    3 => b'T',
-                    _ => continue,
-                };
-                out_bytes.push(b);
-                km.push(b as char);
-                km.remove(0);
+                out_bytes.push(b"ACGT"[nextbase]);
+                code = ((code << 2) | nextbase) & prefix_mask;
                 // Transition GC bin every win_size bases (Perl's createSeq outer loop).
                 if out_bytes.len() % self.win_size == 0 {
                     current_gc_bin = gc_to_gc_weights[current_gc_bin].sample(rng);
@@ -457,22 +465,32 @@ impl SeqModel {
                                 rebuild with --te_annot <tsv_file> to enable TE insertion");
                 }
             }
-            if sim_total > 0 {
+            if cfg.tandem_pieces.is_none() && sim_total > 0 {
                 let recs = insert_simple_repeats(
                     &mut out_bytes,
                     &gc_bins,
                     rm,
                     self,
+                    &all_records,
                     cfg.sim_frac,
                     soft,
                     rng,
                     cfg.evolve_opts(),
                 );
                 all_records.extend(recs);
-            } else if cfg.sim_frac.is_some() {
+            } else if cfg.tandem_pieces.is_none() && cfg.sim_frac.is_some() {
                 log::warn!("--sim_frac provided but the model has no simple repeat records; \
                             rebuild with --tandem_annot <tsv_file> to enable simple repeat insertion");
             }
+        }
+
+        // Scrambled tandem pieces need no repeat profile.
+        if let Some((cfg, deck)) = emit_cfg.and_then(|c| c.tandem_pieces.map(|d| (c, d))) {
+            let mut deck = deck.borrow_mut();
+            let target = cfg.sim_frac.unwrap_or(100.0 * deck.stretch_fraction);
+            log::info!("  => inserting {:.2}% scrambled tandem repeats", target);
+            let recs = deck.insert(&mut out_bytes, &gc_bins, &all_records, target, cfg.soft_mask, rng);
+            all_records.extend(recs);
         }
 
         (String::from_utf8(out_bytes).expect("sequence is not valid UTF-8"), all_records)
@@ -481,306 +499,66 @@ impl SeqModel {
     /// Build a sequence model from a FASTA file.
     ///
     /// Pass 1 computes GC bins from the *raw* sequence (unmasked), matching the
-    /// Perl default where `calcBinGC()` runs before masking.
+    /// Perl default where `calcBinGC()` runs before masking: the raw GC of every
+    /// `win_size` window, a histogram of window GC in 0.1% slots (full windows
+    /// only), then GC bins and a smoothed bin per window.
     ///
-    /// Pass 2 counts k-mers only over unmasked [ACGT] positions.  If `mask` is
-    /// provided, any position falling inside a mask interval is treated as N
-    /// (kmer buffer cleared) so it does not contribute to the frequency model.
+    /// The annotation files, if any, are then read once: repeats are profiled
+    /// into GC bins and their intervals join the mask.
+    ///
+    /// Pass 2 counts k-mers per GC bin over unmasked A/C/G/T.  A masked position
+    /// breaks the k-mer context exactly like an N.
     pub fn model(path: impl AsRef<Path>, config: Option<&ModelConfig>) -> SeqModel {
+        let path = path.as_ref();
         let mut seq_model = SeqModel::new();
-        // Calculate the running smoothed average GC level for in 1kb windows
-        //
-        // smoothed_avg[0] = avg( win_avg[0] .. win_avg[5] )
-        //
-        // Convert non ACGTacgt to N
-        //
-        // Skip any kmer containing an N
-        // Add count to GC bin (1000bp non-overlapping windows)
-        //            Uses bingc ( 10kb averages of 1kb windows )
-        // GC:
-        //    |----1000bp----|
-        //                   |-------1000bp----|
-        //                                     |...
-        //
-        //      gc = count_gc / count_acgt
-        //      count_acgt != length(seq) if there are Ns
-        //      gcHash{seq_id} = [bin1, bin2, ...]
-        //      count[ 1000*gc ]++  (1000 slots)
-        //      cumulative[ 1 ] = cumulative[0] + count[1]; (1000 slots)
-        //      total = total number of bins
-        //      gcBuckets = 25
-        //      gcBins[ [i, cumulative[i]]
-        //      gc[] = 25 gc ranges that evenly divide the genome
-        //      blk = 10000/1000 / 2 = 5
-        //      bingc[
-        //      |----1kb---|----1kb---|...|----1kb---|
-        //      calculate average GC in -5/+5 around each 1kb window
-        //
-        let print_garlic = true;
         let win_size = config.map_or(1000, |c| c.win_size);
         let kmer_size = config.map_or(4, |c| c.kmer_size);
         let max_gc_bins = config.map_or(25, |c| c.num_gc_bins);
+        let perl_compat = config.map_or(false, |c| c.perl_compat);
+        let print_tables = config.map_or(false, |c| c.print_tables);
+        assert!(
+            (1..=MAX_KMER_SIZE).contains(&kmer_size),
+            "kmer_size must be between 1 and {}",
+            MAX_KMER_SIZE
+        );
+        assert!(win_size >= kmer_size, "win_size must be at least kmer_size");
+        assert!(max_gc_bins >= 1, "num_gc_bins must be at least 1");
         seq_model.win_size = win_size;
         seq_model.kmer_size = kmer_size;
-        let window_size = win_size;
-        let (raw, _) = crate::io::open_raw(path.as_ref());
-        let mut buf = BufReader::new(raw);
 
-        let mut bytes = [0; 512];
-        let mut in_header = false;
-        let mut win_at_count = 0;
-        let mut win_cg_count = 0;
-        let mut win_bp_count = 0;
-
-        let perl_compat = config.map_or(false, |c| c.perl_compat);
-
-        // Pass 1: raw GC of every window at full precision, a histogram of window
-        // GC in 0.1% slots (full windows only), then equal-population GC bins and
-        // smoothed per-window bin assignments (below).
+        // ---- Pass 1: base counts and raw GC per window -----------------------
         //
         // `perl_compat` follows GARLIC 1.4 calcBinGC/classGC exactly: histogram
         // slot int(1000*gc) instead of rounding, and a trailing partial window is
-        // ignored with the chromosome's last full-window GC repeated in its place.
-        let mut gc_hist = [0u32; 1001];
-        // Per chromosome: name, raw GC per window (None = no A/C/G/T), and the
-        // number of full windows (a trailing entry may follow for the tail).
-        let mut chrom_raw_gc: Vec<(String, Vec<Option<f64>>, usize)> = Vec::new();
-        let mut cur_raw_gc: Vec<Option<f64>> = Vec::new();
+        // ignored with the sequence's last full-window GC repeated in its place.
+        let mut gc_pass = GcPass {
+            win_size,
+            perl_compat,
+            base_counts: [0; 5],
+            win_cg: 0,
+            win_at: 0,
+            win_bp: 0,
+            hist: [0u32; 1001],
+            cur_name: String::new(),
+            cur_raw_gc: Vec::new(),
+            seqs: Vec::new(),
+        };
+        fasta::scan(path, &mut gc_pass);
+        let GcPass { base_counts, hist: gc_hist, seqs, .. } = gc_pass;
 
-        let mut p1_chr_name = String::new();
-        let mut p1_in_header_name = false;
-
-        fn window_gc(cg: usize, at: usize) -> Option<f64> {
-            if cg + at > 0 { Some(cg as f64 / (cg + at) as f64) } else { None }
-        }
-        // Record a full window's raw GC.
-        fn push_window(cg: usize, at: usize, raw: &mut Vec<Option<f64>>, hist: &mut [u32; 1001],
-                       perl_compat: bool) {
-            let gc = window_gc(cg, at);
-            if let Some(g) = gc {
-                let slot = if perl_compat { (1000.0 * g) as usize } else { (1000.0 * g).round() as usize };
-                hist[slot] += 1;
-            }
-            raw.push(gc);
-        }
-        // Close a chromosome.  The trailing partial window (if any) gets its own
-        // GC; Perl instead repeats the last full window's GC, partial or not.
-        fn finish_chrom(name: &str, raw: &mut Vec<Option<f64>>, partial: Option<Option<f64>>,
-                        perl_compat: bool, out: &mut Vec<(String, Vec<Option<f64>>, usize)>) {
-            let n_full = raw.len();
-            if perl_compat {
-                let last = raw.last().copied().flatten();
-                raw.push(last);
-            } else if let Some(gc) = partial {
-                raw.push(gc);
-            }
-            out.push((name.to_string(), std::mem::take(raw), n_full));
-        }
-
-        loop {
-            match buf.read(&mut bytes) {
-                // EOF Reached
-                Ok(0) => {
-                    if win_bp_count == window_size {
-                        push_window(win_cg_count, win_at_count, &mut cur_raw_gc, &mut gc_hist, perl_compat);
-                        win_bp_count = 0;
-                    }
-                    if !p1_chr_name.is_empty() || !cur_raw_gc.is_empty() {
-                        let partial = (win_bp_count > 0).then(|| window_gc(win_cg_count, win_at_count));
-                        finish_chrom(&p1_chr_name, &mut cur_raw_gc, partial, perl_compat, &mut chrom_raw_gc);
-                    }
-                    break;
-                }
-                Ok(n) => {
-                    for i in 0..n {
-                        if win_bp_count == window_size {
-                            push_window(win_cg_count, win_at_count, &mut cur_raw_gc, &mut gc_hist, perl_compat);
-                            win_at_count = 0;
-                            win_cg_count = 0;
-                            win_bp_count = 0;
-                        }
-
-                        if bytes[i] == '>' as u8 {
-                            if !p1_chr_name.is_empty() || !cur_raw_gc.is_empty() {
-                                let partial = (win_bp_count > 0).then(|| window_gc(win_cg_count, win_at_count));
-                                finish_chrom(&p1_chr_name, &mut cur_raw_gc, partial, perl_compat, &mut chrom_raw_gc);
-                            }
-                            in_header = true;
-                            p1_in_header_name = true;
-                            p1_chr_name.clear();
-                            win_cg_count = 0;
-                            win_at_count = 0;
-                            win_bp_count = 0;
-                            continue;
-                        }
-                        if bytes[i] == '\n' as u8 {
-                            if in_header { p1_in_header_name = false; }
-                            in_header = false;
-                            continue;
-                        }
-                        if in_header {
-                            if p1_in_header_name {
-                                if bytes[i] == b' ' || bytes[i] == b'\t' {
-                                    p1_in_header_name = false;
-                                } else {
-                                    p1_chr_name.push(bytes[i] as char);
-                                }
-                            }
-                            continue;
-                        }
-                        // Sequence body (not in header — all header cases continued above)
-                        match bytes[i] as char {
-                                'A' => {
-                                    seq_model.a_count += 1;
-                                    win_at_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'T' => {
-                                    seq_model.t_count += 1;
-                                    win_at_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'C' => {
-                                    seq_model.c_count += 1;
-                                    win_cg_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'G' => {
-                                    seq_model.g_count += 1;
-                                    win_cg_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'a' => {
-                                    seq_model.a_count += 1;
-                                    win_at_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                't' => {
-                                    seq_model.t_count += 1;
-                                    win_at_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'c' => {
-                                    seq_model.c_count += 1;
-                                    win_cg_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'g' => {
-                                    seq_model.g_count += 1;
-                                    win_cg_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                // IUB Codes (all translate to N's)
-                                'n' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'N' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'R' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'Y' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'K' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'M' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'S' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'W' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'B' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'D' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'H' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'V' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'r' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'y' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'k' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'm' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                's' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'w' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'b' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'd' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'h' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                'v' => {
-                                    seq_model.n_count += 1;
-                                    win_bp_count += 1;
-                                }
-                                _other => (),
-                            }
-                    }
-                }
-                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => panic!("{:?}", e),
-            };
-        }
-        seq_model.source_sequence_size = seq_model.a_count
-            + seq_model.c_count
-            + seq_model.g_count
-            + seq_model.t_count
-            + seq_model.n_count;
-        if print_garlic {
-            println!("Sequence Stats");
-            println!("    A : {}", seq_model.a_count);
-            println!("    C : {}", seq_model.c_count);
-            println!("    G : {}", seq_model.g_count);
-            println!("    T : {}", seq_model.t_count);
-            println!("    N : {}", seq_model.n_count);
-            println!(" Total: {}", seq_model.source_sequence_size);
-        }
+        seq_model.a_count = base_counts[0];
+        seq_model.c_count = base_counts[1];
+        seq_model.g_count = base_counts[2];
+        seq_model.t_count = base_counts[3];
+        seq_model.n_count = base_counts[fasta::BASE_AMBIG as usize];
+        seq_model.source_sequence_size = base_counts.iter().sum();
+        println!("Sequence Stats");
+        println!("    A : {}", seq_model.a_count);
+        println!("    C : {}", seq_model.c_count);
+        println!("    G : {}", seq_model.g_count);
+        println!("    T : {}", seq_model.t_count);
+        println!("    N : {}", seq_model.n_count);
+        println!(" Total: {}", seq_model.source_sequence_size);
 
         // GC bins: `bin_starts[k]` is the lowest GC (per mille) assigned to bin k.
         let (bin_starts, gc_ranges) = if perl_compat {
@@ -799,10 +577,12 @@ impl SeqModel {
         // rounded once to 0.1%), assign bins, and count transitions between
         // consecutive full windows.  Perl's flank is int((10 kb / win) / 2).
         let flank = if perl_compat { (10_000 / win_size) / 2 } else { 5 };
-        // chrom_gc_bins[chrom][w] = smoothed GC bin of window w (sentinel_bin if none),
-        // including an entry for a trailing partial window.
-        let mut chrom_gc_bins: HashMap<String, Vec<u32>> = HashMap::new();
-        for (name, raw, n_full) in &chrom_raw_gc {
+        // seq_bins[s][w] = smoothed GC bin of window w of the s-th sequence in the
+        // file (sentinel_bin if none), including an entry for a trailing partial
+        // window.
+        let mut seq_names: Vec<String> = Vec::with_capacity(seqs.len());
+        let mut seq_bins: Vec<Vec<u32>> = Vec::with_capacity(seqs.len());
+        for SeqWindows { name, raw_gc: raw, n_full } in seqs {
             let n = raw.len();
             let mut bins: Vec<u32> = Vec::with_capacity(n);
             for i in 0..n {
@@ -815,7 +595,7 @@ impl SeqModel {
                 let bin = if num > 0 { gc_bin_of(sum / num as f64, &bin_starts) as u32 } else { sentinel_bin };
                 bins.push(bin);
             }
-            let full = &bins[..*n_full];
+            let full = &bins[..n_full];
             for &b in full {
                 if b < sentinel_bin {
                     seq_model.gc_ranges[b as usize].count += 1;
@@ -826,12 +606,13 @@ impl SeqModel {
                     seq_model.gc_trans[w[0] as usize][w[1] as usize] += 1.0;
                 }
             }
-            chrom_gc_bins.insert(name.clone(), bins);
+            seq_names.push(name);
+            seq_bins.push(bins);
         }
 
-        // Print a summary of GC bins with their window counts and approximate base-pair
-        // coverage.  This appears before Pass 2 so the user can sanity-check the input
-        // sequence composition before the heavier k-mer counting begins.
+        // Summary of GC bins with their window counts and approximate base-pair
+        // coverage, printed before Pass 2 so the input composition can be
+        // sanity-checked early.
         {
             let nbins = seq_model.gc_ranges.len();
             println!("\nGC Bin Summary ({} bin{}, win_size={}):",
@@ -852,165 +633,45 @@ impl SeqModel {
             println!();
         }
 
-        // Initialize a hashes to hold per-gc-bin kmer counts
-        let mut maps = Vec::new();
-        for _v in seq_model.gc_ranges.iter() {
-            let hm: HashMap<String, u64> = HashMap::new();
-            maps.push(hm);
+        // Bins by sequence name for the repeat profilers.
+        let mut chrom_gc_bins: HashMap<String, Vec<u32>> = HashMap::with_capacity(seq_names.len());
+        let mut duplicate_names = 0usize;
+        for (name, bins) in seq_names.iter().zip(&seq_bins) {
+            if chrom_gc_bins.contains_key(name) {
+                if duplicate_names == 0 {
+                    log::warn!(
+                        "sequence name {:?} occurs more than once in {:?}; annotations \
+                         under that name are applied to the first occurrence only",
+                        name, path
+                    );
+                }
+                duplicate_names += 1;
+            } else {
+                chrom_gc_bins.insert(name.clone(), bins.clone());
+            }
+        }
+        if duplicate_names > 1 {
+            log::warn!("{} duplicate sequence names in total", duplicate_names);
         }
 
-        // Pass 2: k-mer counting
+        // ---- Repeat profiling and the k-mer mask ------------------------------
         //
-        // Rewind to beginning of FASTA file and count k-mers per GC bin,
-        // skipping any position that is masked (treated as N).
-        //
-        // Masking is applied only in this pass — Pass 1 (GC binning) uses the
-        // raw sequence, matching the Perl default where calcBinGC() runs before
-        // masking.
-        //
-        // To support per-position masking we track:
-        //   bp_count     — total bases seen across all sequences (maps into bingc[])
-        //   chr_bp_count — 0-based position within the current sequence (for mask lookup)
-        //   chr_name     — current sequence id (first word of FASTA header)
-        // Reopen the file for Pass 2 — seeking is not possible when the reader
-        // wraps a GzDecoder, so we simply open a fresh reader.
-        let (raw2, _) = crate::io::open_raw(path.as_ref());
-        buf = BufReader::new(raw2);
-        in_header = false;
-        let kmer_len = kmer_size;
-        let mut kmer: VecDeque<char> = VecDeque::with_capacity(kmer_size);
-        let mut chr_bp_count: u32 = 0;
-        let mut chr_name = String::new();
-        let mut in_header_name = false; // true until first whitespace after '>'
-
-        // mask_cursor is refreshed per chromosome as headers are encountered.
-        // When config has no mask it stays None and masking is skipped entirely.
-        let mask = config.and_then(|c| c.mask);
-        let mut mask_cursor: Option<crate::masking::MaskCursor> = None;
-
-        // GC-bin lookup helper: uses the per-chromosome smoothed bins built during
-        // the smoothing pass.  This avoids indexing into bingc with a global base
-        // counter — that approach accumulated a deficit of one slot per chromosome
-        // and panicked on genomes with many sequences.
-        let gc_bin_for = |chr: &str, chr_pos: u32| -> usize {
-            let win = chr_pos as usize / win_size;
-            chrom_gc_bins
-                .get(chr)
-                .and_then(|v| v.get(win))
-                .copied()
-                .unwrap_or(sentinel_bin) as usize
-        };
-
-        loop {
-            match buf.read(&mut bytes) {
-                Ok(0) => {
-                    // EOF: flush the last kmer if one is pending.
-                    if kmer.len() == kmer_len && chr_bp_count >= kmer_len as u32 {
-                        let gc_bin = gc_bin_for(&chr_name, chr_bp_count - kmer_len as u32);
-                        if gc_bin < actual_bins {
-                            let s: String = kmer.iter().collect();
-                            *maps[gc_bin].entry(s).or_default() += 1;
-                        }
-                        kmer.pop_front();
-                    }
-                    break;
-                }
-                Ok(n) => {
-                    for i in 0..n {
-                        // Count the full k-mer that just became available.
-                        // chr_bp_count reflects all bases pushed so far in this chromosome;
-                        // the most-recently-added base is at position chr_bp_count-1.
-                        if kmer.len() == kmer_len && chr_bp_count >= kmer_len as u32 {
-                            let gc_bin = gc_bin_for(&chr_name, chr_bp_count - kmer_len as u32);
-                            if gc_bin < actual_bins {
-                                let s: String = kmer.iter().collect();
-                                *maps[gc_bin].entry(s).or_default() += 1;
-                            }
-                            kmer.pop_front();
-                        }
-
-                        let ch = bytes[i];
-
-                        if ch == b'>' {
-                            // New sequence: discard any partial kmer, reset per-chr counters.
-                            kmer.clear();
-                            chr_bp_count = 0;
-                            chr_name.clear();
-                            in_header = true;
-                            in_header_name = true;
-                            mask_cursor = None;
-                            continue;
-                        }
-
-                        if in_header {
-                            if ch == b'\n' {
-                                in_header = false;
-                                in_header_name = false;
-                                // Now that we have the full chr_name, get a cursor
-                                mask_cursor = mask.map(|m| m.cursor_for(&chr_name));
-                            } else if in_header_name {
-                                if ch == b' ' || ch == b'\t' {
-                                    in_header_name = false; // stop at first whitespace
-                                } else {
-                                    chr_name.push(ch as char);
-                                }
-                            }
-                            continue;
-                        }
-
-                        // Skip line breaks and other non-sequence bytes *before* the mask
-                        // check: counting them as positions in masked regions made
-                        // chr_bp_count drift ahead (one per FASTA line inside a mask),
-                        // shifting both mask lookups and GC-bin assignment downstream.
-                        // The accepted set matches the bytes Pass 1 counts as positions.
-                        if !b"ACGTNRYKMSWBDHVacgtnrykmswbdhv".contains(&ch) {
-                            continue;
-                        }
-
-                        // Sequence data — check mask before deciding how to handle the base
-                        let masked = mask_cursor
-                            .as_mut()
-                            .map_or(false, |c| c.is_masked(chr_bp_count));
-
-                        if masked {
-                            kmer.clear();
-                            chr_bp_count += 1;
-                            continue;
-                        }
-
-                        match ch as char {
-                            'A' | 'a' => { kmer.push_back('A'); chr_bp_count += 1; }
-                            'C' | 'c' => { kmer.push_back('C'); chr_bp_count += 1; }
-                            'G' | 'g' => { kmer.push_back('G'); chr_bp_count += 1; }
-                            'T' | 't' => { kmer.push_back('T'); chr_bp_count += 1; }
-                            // N and all IUB ambiguity codes break the k-mer context
-                            'N' | 'n' | 'R' | 'r' | 'Y' | 'y' | 'K' | 'k' |
-                            'M' | 'm' | 'S' | 's' | 'W' | 'w' | 'B' | 'b' |
-                            'D' | 'd' | 'H' | 'h' | 'V' | 'v' => {
-                                kmer.clear();
-                                chr_bp_count += 1;
-                            }
-                            _ => (),
-                        }
-                    }
-                }
-                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => panic!("{:?}", e),
-            };
-        }
-
-        // Pass 3: Repeat profiling
-        // Profile TE and simple repeats from annotation files (if provided).
-        // Uses chrom_gc_bins built during Pass 1 smoothing.
+        // Each annotation file is read once, here: its records are profiled into
+        // GC bins and its intervals are added to the mask for Pass 2.
+        let mut mask = MaskSet::new();
         if let Some(cfg) = config {
+            if let Some(extra) = cfg.mask {
+                mask.add_from(extra);
+            }
             if cfg.te_annot_file.is_some() || cfg.tandem_annot_file.is_some() {
                 let mut rm = RepeatModel::new(actual_bins);
                 let te_ivs = if let Some(rpath) = cfg.te_annot_file {
-                    log::info!("  Profiling TE repeats from {:?}...", rpath);
+                    log::info!("Profiling TE repeats from {:?}...", rpath);
                     let te_ivs = profile_repeats(rpath, &chrom_gc_bins, win_size as u32,
                                                  actual_bins, &mut rm, cfg.gene_filter,
                                                  cfg.perl_compat);
-                    log::info!("  {} TE records profiled", rm.te_count());
+                    log::info!("  {} TE records profiled, {} masked intervals",
+                        rm.te_count(), te_ivs.values().map(|v| v.len()).sum::<usize>());
                     te_ivs
                 } else {
                     crate::io::IntervalMap::new()
@@ -1021,186 +682,371 @@ impl SeqModel {
                     } else {
                         None
                     };
-                    log::info!("  Profiling tandem repeats from {:?}...", tpath);
-                    profile_trf(tpath, &chrom_gc_bins, win_size as u32, &mut rm,
-                                te_opt, cfg.gene_filter);
-                    log::info!("  {} simple repeat records profiled", rm.simple_count());
+                    log::info!("Profiling tandem repeats from {:?}...", tpath);
+                    let trf_ivs = profile_trf(tpath, &chrom_gc_bins, win_size as u32, &mut rm,
+                                              te_opt, cfg.gene_filter, Some(path), cfg.perl_compat);
+                    log::info!("  {} simple repeat records profiled, {} masked intervals",
+                        rm.simple_count(), trf_ivs.values().map(|v| v.len()).sum::<usize>());
+                    mask.add(trf_ivs);
                 }
+                mask.add(te_ivs);
                 seq_model.repeat_model = Some(rm);
             }
         }
-
-        // Need:  tot_sum : total number of words counted in the input sequence (over all GC bins)
-        //        gc_sum{GC} : total number of words counted in a given GC bin
-
-        // Initialize a hashes to hold per-gc-bin kmer flanking base frequencies
-        for _v in seq_model.gc_ranges.iter() {
-            let hm: BTreeMap<String, [f64; 4]> = BTreeMap::new();
-            seq_model.gc_binned_kmer_flank_freqs.push(hm);
+        if let Some(cfg) = config {
+            if let (Some(pieces), Some(annot)) = (cfg.tandem_pieces, cfg.tandem_annot_file) {
+                log::info!("Scrambling tandem repeats from {:?}...", annot);
+                // TE intervals are in the mask already, merged per sequence.
+                let te_ivs = match cfg.te_annot_file {
+                    Some(te) if cfg.filter_te_tandems => Some(te_intervals_of(te)),
+                    _ => None,
+                };
+                scrambled::build_pieces(path, annot, pieces, &scrambled::BuildContext {
+                    gc_bins: &chrom_gc_bins,
+                    num_bins: actual_bins,
+                    win_size: win_size as u32,
+                    gc_ranges: seq_model.gc_ranges_key(),
+                    real_bases: (seq_model.source_sequence_size - seq_model.n_count) as u64,
+                    gene_filter: cfg.gene_filter,
+                    te_intervals: te_ivs.as_ref(),
+                });
+            }
         }
+        drop(chrom_gc_bins);
+        let mask = if mask.interval_count() > 0 {
+            log::info!("Total mask: {} intervals across all sequences", mask.interval_count());
+            warn_unknown_annotation_names(&mask, &seq_names);
+            Some(&mask)
+        } else {
+            None
+        };
 
-        let n_kmers = 4f64.powi(kmer_size as i32);
-        seq_model.gc_kmer_totals = maps
-            .iter()
-            .map(|m| m.values().sum::<u64>() as f64 + n_kmers)
-            .collect();
+        // ---- Pass 2: k-mer counting -------------------------------------------
+        //
+        // The file is read again (a gzip stream cannot be rewound).  Masking is
+        // applied only here; Pass 1 used the raw sequence.
+        //
+        // Counts are a dense table: `kmer_counts[(bin << 2k) | code]`, where
+        // `code` packs the k-mer two bits per base, first base highest.
+        let table_bits = 2 * kmer_size;
+        let table_size = 1usize << table_bits;
+        let mut kmer_pass = KmerPass {
+            kmer_size,
+            win_size,
+            code_mask: table_size - 1,
+            table_bits,
+            num_bins: actual_bins,
+            counts: vec![0u64; actual_bins * table_size],
+            seq_bins: &seq_bins,
+            bins: &[],
+            next_seq: 0,
+            mask,
+            cursor: None,
+            code: 0,
+            valid: 0,
+            pos: 0,
+        };
+        fasta::scan(path, &mut kmer_pass);
+        let kmer_counts = kmer_pass.counts;
 
-        let bases = vec!['A', 'C', 'G', 'T'];
-        let mut bin_idx = 0;
-        for kmer_bin in maps.iter() {
-            if print_garlic {
-                println!(
-                    "#GC={:.1}-{:.1}",
-                    seq_model.gc_ranges[bin_idx].start as f64 / 10.0,
-                    seq_model.gc_ranges[bin_idx].end as f64 / 10.0
-                );
-            }
-            // Garlic uses the highest end of the GC range as the GC fraction for this bin.
-            // Fix 4: use floating-point division; integer division truncated to 0 for all
-            //        bins except 100% GC (e.g. end=400 → 400/1000=0, not 0.4).
-            let p_val = seq_model.gc_ranges[bin_idx].end as f64 / 1000.0;
-            let q_val = 1.0 - p_val;
-            let mut bin_word_count = 0u64;
-            for (_kmer, count) in kmer_bin.iter() {
-                bin_word_count += count;
-            }
+        // ---- Conditional base frequencies per (k-1)-mer prefix ----------------
+        //
+        // With `print_tables` the k-mer and GC-transition tables are also written
+        // to stdout in the layout of the GARLIC 1.4 `.kmer`/`.GCt` data files.
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::new(stdout.lock());
+        let n_kmers = table_size as f64;
+        let num_prefixes = table_size / 4;
+        for bin_idx in 0..actual_bins {
+            let bin_counts = &kmer_counts[bin_idx * table_size..(bin_idx + 1) * table_size];
+            let range = seq_model.gc_ranges[bin_idx];
+            let bin_word_count: u64 = bin_counts.iter().sum();
+            seq_model.gc_kmer_totals.push(bin_word_count as f64 + n_kmers);
             log::debug!("BIN_WORDS bin={} gc={:.1}-{:.1} words={}",
-                bin_idx,
-                seq_model.gc_ranges[bin_idx].start as f64 / 10.0,
-                seq_model.gc_ranges[bin_idx].end as f64 / 10.0,
-                bin_word_count);
-            let mut kmer = String::with_capacity(kmer_size);
-            for x in 0..(bases.len().pow((kmer_len - 1) as u32)) {
-                kmer.clear();
-                for y in (0..(kmer_len - 1)).rev() {
-                    let twobit_base = (x & (3 << (y * 2))) >> (y * 2);
-                    match twobit_base {
-                        0 => kmer.push('A'),
-                        1 => kmer.push('C'),
-                        2 => kmer.push('G'),
-                        3 => kmer.push('T'),
-                        _other => (),
-                    }
+                bin_idx, range.start as f64 / 10.0, range.end as f64 / 10.0, bin_word_count);
+            if print_tables {
+                writeln!(out, "#GC={:.1}-{:.1}", range.start as f64 / 10.0, range.end as f64 / 10.0)
+                    .expect("Write error");
+            }
+            // A prefix never seen in this bin falls back on the bin's GC level;
+            // like GARLIC, the top of the bin's GC range is used.
+            let p_val = range.end as f64 / 1000.0;
+            let q_val = 1.0 - p_val;
+            let mut freqs_by_prefix: BTreeMap<String, [f64; 4]> = BTreeMap::new();
+            let mut prefix = String::with_capacity(kmer_size);
+            for x in 0..num_prefixes {
+                prefix.clear();
+                for y in (0..kmer_size - 1).rev() {
+                    prefix.push(b"ACGT"[(x >> (2 * y)) & 3] as char);
                 }
-                let mut group_total = 0;
-                for b in bases.iter() {
-                    kmer.push(*b);
-                    match kmer_bin.get(&kmer) {
-                        Some(val) => group_total += val,
-                        None => (),
-                    }
-                    kmer.pop();
-                }
-
-
-                let kmer_entry = seq_model.gc_binned_kmer_flank_freqs[bin_idx]
-                    .entry(kmer.clone())
-                    .or_default();
-                let mut bidx = 0;
-                for b in bases.iter() {
-                    kmer.push(*b);
-                    if group_total > 0 {
-                        match kmer_bin.get(&kmer) {
-                            // lossy conversion from usize to f64...hmmm
-                            Some(val) => {
-                                let vf = *val as f64;
-                                kmer_entry[bidx] = vf / (group_total as f64);
-                                if print_garlic {
-                                    if bin_word_count > 0 {
-                                        println!(
-                                            "{}\t{:.8}\t{:0.8}\t{}",
-                                            kmer,
-                                            (vf / (group_total as f64)),
-                                            (vf / (bin_word_count as f64)),
-                                            *val
-                                        );
-                                    } else {
-                                        println!(
-                                            "{}\t{:.8}\t-\t{}",
-                                            kmer,
-                                            (vf / (group_total as f64)),
-                                            *val
-                                        );
-                                    }
-                                }
-                            }
-                            None => {
-                                kmer_entry[bidx] = 0.0 as f64;
-                                if print_garlic {
-                                    println!("{}\t{:.8}\t{:0.8}\t{}", kmer, 0, 0, 0);
-                                }
-                            }
+                let group = &bin_counts[x * 4..x * 4 + 4];
+                let group_total: u64 = group.iter().sum();
+                let mut freqs = [0.0f64; 4];
+                for (b, &count) in group.iter().enumerate() {
+                    let base = b"ACGT"[b] as char;
+                    if group_total == 0 {
+                        freqs[b] = if b == 0 || b == 3 { q_val / 2.0 } else { p_val / 2.0 };
+                        if print_tables {
+                            writeln!(out, "{}{}\t{:.8}\t0\t0", prefix, base, freqs[b]).expect("Write error");
+                        }
+                    } else if count == 0 {
+                        if print_tables {
+                            writeln!(out, "{}{}\t0\t0\t0", prefix, base).expect("Write error");
                         }
                     } else {
-                        // Fix 5: A/T share the AT-fraction (q_val); C/G share the GC-fraction
-                        //        (p_val). Previously both branches used q_val.
-                        let freq = if *b == 'A' || *b == 'T' {
-                            q_val / 2.0
-                        } else {
-                            p_val / 2.0
-                        };
-                        kmer_entry[bidx] = freq;
-                        if print_garlic {
-                            println!("{}\t{:.8}\t{:0.8}\t{}", kmer, freq, 0, 0);
+                        freqs[b] = count as f64 / group_total as f64;
+                        if print_tables {
+                            writeln!(out, "{}{}\t{:.8}\t{:.8}\t{}", prefix, base, freqs[b],
+                                count as f64 / bin_word_count as f64, count).expect("Write error");
                         }
                     }
-                    kmer.pop();
-                    bidx += 1;
                 }
+                freqs_by_prefix.insert(prefix.clone(), freqs);
             }
-            bin_idx += 1;
+            seq_model.gc_binned_kmer_flank_freqs.push(freqs_by_prefix);
         }
 
-        if print_garlic {
-            println!("");
-            println!("GC to GC counts");
+        // ---- GC-bin transition frequencies ------------------------------------
+        if print_tables {
+            writeln!(out, "\nGC to GC counts").expect("Write error");
         }
-        let def_frq = 1 as f64 / seq_model.gc_ranges.len() as f64;
+        let def_frq = 1.0 / actual_bins as f64;
         seq_model.gc_trans_counts = seq_model.gc_trans.clone();
-        for i in 0..seq_model.gc_ranges.len() {
-            let mut tot = 0.0 as f64;
-            for j in 0..seq_model.gc_ranges.len() {
-                tot += seq_model.gc_trans[i][j];
-            }
-
-            // Do this before we convert the counts into frequencies
-            if print_garlic {
-                for j in 0..seq_model.gc_ranges.len() {
-                    if tot > 0.0 as f64 {
-                        println!(
-                            "{:.1}-{:.1}\t{:.1}-{:.1}\t{:.8}\t{}",
-                            seq_model.gc_ranges[i].start as f64 / 10.0,
-                            seq_model.gc_ranges[i].end as f64 / 10.0,
-                            seq_model.gc_ranges[j].start as f64 / 10.0,
-                            seq_model.gc_ranges[j].end as f64 / 10.0,
-                            seq_model.gc_trans[i][j] as f64 / tot as f64,
-                            seq_model.gc_trans[i][j]
-                        );
-                    } else {
-                        println!(
-                            "{:.1}-{:.1}\t{:.1}-{:.1}\t{:.8}\t{}",
-                            seq_model.gc_ranges[i].start as f64 / 10.0,
-                            seq_model.gc_ranges[i].end as f64 / 10.0,
-                            seq_model.gc_ranges[j].start as f64 / 10.0,
-                            seq_model.gc_ranges[j].end as f64 / 10.0,
-                            def_frq,
-                            0
-                        );
-                    }
+        for i in 0..actual_bins {
+            let tot: f64 = seq_model.gc_trans[i].iter().sum();
+            for j in 0..actual_bins {
+                let count = seq_model.gc_trans[i][j];
+                let freq = if tot > 0.0 { count / tot } else { def_frq };
+                if print_tables {
+                    let (from, to) = (seq_model.gc_ranges[i], seq_model.gc_ranges[j]);
+                    writeln!(out, "{:.1}-{:.1}\t{:.1}-{:.1}\t{:.8}\t{}",
+                        from.start as f64 / 10.0, from.end as f64 / 10.0,
+                        to.start as f64 / 10.0, to.end as f64 / 10.0,
+                        freq, if tot > 0.0 { count } else { 0.0 }).expect("Write error");
                 }
-            }
-
-            for j in 0..seq_model.gc_ranges.len() {
-                if tot > 0.0 as f64 {
-                    // Should there be pseudocounts for the unobserved transitions?
-                    seq_model.gc_trans[i][j] = seq_model.gc_trans[i][j] / tot as f64;
-                } else {
-                    seq_model.gc_trans[i][j] = def_frq;
-                }
+                seq_model.gc_trans[i][j] = freq;
             }
         }
+        out.flush().expect("Write error");
         seq_model
     }
+}
+
+/// Merged intervals of every row of a TE annotation TSV.
+fn te_intervals_of(path: &Path) -> crate::io::IntervalMap {
+    use std::io::BufRead;
+    let mut ivs = crate::io::IntervalMap::new();
+    for line in crate::io::open_reader(path).lines() {
+        let line = line.expect("Read error in repeat TSV");
+        let mut f = line.trim().split('\t');
+        if let (Some(seq), Some(Ok(s)), Some(Ok(e))) =
+            (f.next(), f.next().map(str::parse::<u32>), f.next().map(str::parse::<u32>))
+        {
+            if e > s {
+                ivs.entry(seq.to_string()).or_default().push((s, e));
+            }
+        }
+    }
+    crate::io::sort_and_merge(&mut ivs);
+    ivs
+}
+
+/// Pack an A/C/G/T string two bits per base, first base highest (`""` is 0).
+/// `None` if it holds any other byte.
+fn prefix_code(prefix: &[u8]) -> Option<usize> {
+    prefix.iter().try_fold(0usize, |code, &b| match fasta::BASE_CLASS[b as usize] {
+        c @ 0..=3 => Some((code << 2) | c as usize),
+        _ => None,
+    })
+}
+
+/// Largest supported `kmer_size`.  The k-mer count table has `4^k` cells per GC
+/// bin and the model stores `4^(k-1)` prefixes per bin, so both grow fourfold
+/// with each step.
+pub const MAX_KMER_SIZE: usize = 10;
+
+/// Raw GC of one sequence's windows, from Pass 1 of `SeqModel::model`.
+struct SeqWindows {
+    name: String,
+    /// Raw GC per window; `None` for a window without A/C/G/T.
+    raw_gc: Vec<Option<f64>>,
+    /// Number of full windows; one more entry may follow for the tail.
+    n_full: usize,
+}
+
+/// Pass 1 of `SeqModel::model`: base counts, raw window GC and its histogram.
+struct GcPass {
+    win_size: usize,
+    perl_compat: bool,
+    /// Indexed by base class: A, C, G, T, ambiguous.
+    base_counts: [usize; 5],
+    win_cg: usize,
+    win_at: usize,
+    win_bp: usize,
+    /// Full windows per GC value (per mille).
+    hist: [u32; 1001],
+    cur_name: String,
+    cur_raw_gc: Vec<Option<f64>>,
+    seqs: Vec<SeqWindows>,
+}
+
+impl GcPass {
+    fn window_gc(&self) -> Option<f64> {
+        let acgt = self.win_cg + self.win_at;
+        if acgt > 0 { Some(self.win_cg as f64 / acgt as f64) } else { None }
+    }
+
+    fn reset_window(&mut self) {
+        self.win_cg = 0;
+        self.win_at = 0;
+        self.win_bp = 0;
+    }
+}
+
+impl FastaSink for GcPass {
+    fn start_seq(&mut self, name: &str) {
+        self.cur_name.clear();
+        self.cur_name.push_str(name);
+        self.reset_window();
+    }
+
+    #[inline]
+    fn base(&mut self, class: u8) {
+        const IS_CG: [usize; 5] = [0, 1, 1, 0, 0];
+        const IS_AT: [usize; 5] = [1, 0, 0, 1, 0];
+        let c = class as usize;
+        self.base_counts[c] += 1;
+        self.win_cg += IS_CG[c];
+        self.win_at += IS_AT[c];
+        self.win_bp += 1;
+        if self.win_bp == self.win_size {
+            let gc = self.window_gc();
+            if let Some(g) = gc {
+                let slot = if self.perl_compat { (1000.0 * g) as usize } else { (1000.0 * g).round() as usize };
+                self.hist[slot] += 1;
+            }
+            self.cur_raw_gc.push(gc);
+            self.reset_window();
+        }
+    }
+
+    fn end_seq(&mut self) {
+        let n_full = self.cur_raw_gc.len();
+        let len = n_full as u64 * self.win_size as u64 + self.win_bp as u64;
+        if len > u32::MAX as u64 {
+            // Positions (annotation intervals, mask lookups) are 32-bit.
+            log::error!(
+                "sequence {:?} is {} bp; sequences longer than {} bp are not supported",
+                self.cur_name, len, u32::MAX
+            );
+            std::process::exit(1);
+        }
+        // The trailing partial window (if any) gets its own GC; Perl instead
+        // repeats the last full window's GC, partial window or not.
+        if self.perl_compat {
+            let last = self.cur_raw_gc.last().copied().flatten();
+            self.cur_raw_gc.push(last);
+        } else if self.win_bp > 0 {
+            let gc = self.window_gc();
+            self.cur_raw_gc.push(gc);
+        }
+        self.seqs.push(SeqWindows {
+            name: std::mem::take(&mut self.cur_name),
+            raw_gc: std::mem::take(&mut self.cur_raw_gc),
+            n_full,
+        });
+        self.reset_window();
+    }
+}
+
+/// Pass 2 of `SeqModel::model`: k-mer counts per GC bin.
+///
+/// A k-mer is counted in the bin of the window holding its first base.
+/// Ambiguous and masked positions break the k-mer context.
+struct KmerPass<'a> {
+    kmer_size: usize,
+    win_size: usize,
+    code_mask: usize,
+    table_bits: usize,
+    num_bins: usize,
+    /// `counts[(bin << table_bits) | code]`
+    counts: Vec<u64>,
+    /// Window bins of every sequence, in file order (from Pass 1).
+    seq_bins: &'a [Vec<u32>],
+    /// Window bins of the current sequence.
+    bins: &'a [u32],
+    next_seq: usize,
+    mask: Option<&'a MaskSet>,
+    cursor: Option<MaskCursor<'a>>,
+    /// The last `kmer_size` bases, two bits each.
+    code: usize,
+    /// Unbroken A/C/G/T run length ending at the previous position.
+    valid: usize,
+    /// 0-based position of the next base in the current sequence.
+    pos: usize,
+}
+
+impl FastaSink for KmerPass<'_> {
+    fn start_seq(&mut self, name: &str) {
+        self.bins = self.seq_bins.get(self.next_seq).map_or(&[], |b| b.as_slice());
+        self.next_seq += 1;
+        self.cursor = self.mask.map(|m| m.cursor_for(name));
+        self.valid = 0;
+        self.pos = 0;
+    }
+
+    #[inline]
+    fn base(&mut self, class: u8) {
+        let pos = self.pos;
+        self.pos += 1;
+        let masked = match self.cursor.as_mut() {
+            Some(c) => c.is_masked(pos as u32),
+            None => false,
+        };
+        if class > 3 || masked {
+            self.valid = 0;
+            return;
+        }
+        self.code = ((self.code << 2) | class as usize) & self.code_mask;
+        self.valid += 1;
+        if self.valid >= self.kmer_size {
+            let win = (pos + 1 - self.kmer_size) / self.win_size;
+            if let Some(&bin) = self.bins.get(win) {
+                if (bin as usize) < self.num_bins {
+                    self.counts[((bin as usize) << self.table_bits) | self.code] += 1;
+                }
+            }
+        }
+    }
+
+    fn end_seq(&mut self) {}
+}
+
+/// Warn when annotation intervals name sequences that are not in the FASTA:
+/// they mask and profile nothing, which is easy to miss (`1` vs `chr1`).
+fn warn_unknown_annotation_names(mask: &MaskSet, seq_names: &[String]) {
+    let known: std::collections::HashSet<&str> = seq_names.iter().map(|s| s.as_str()).collect();
+    let mut total = 0usize;
+    let mut unknown: Vec<&str> = Vec::new();
+    for name in mask.seq_names() {
+        total += 1;
+        if !known.contains(name) {
+            unknown.push(name);
+        }
+    }
+    if unknown.is_empty() {
+        return;
+    }
+    unknown.sort_unstable();
+    let examples: Vec<&str> = unknown.iter().take(5).copied().collect();
+    log::warn!(
+        "{} of {} sequence names in the annotation files are not in the FASTA \
+         (e.g. {}); their annotations are ignored{}",
+        unknown.len(),
+        total,
+        examples.join(", "),
+        if unknown.len() == total { " -- NOTHING will be masked or profiled" } else { "" }
+    );
 }
 
 #[cfg(test)]
@@ -1212,6 +1058,12 @@ mod tests {
     // -----------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------
+
+    /// A temp FASTA path unique to this process, so concurrent test runs on one
+    /// machine do not overwrite each other's files.
+    fn tmp_fasta(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("{}_{}.fa", name, std::process::id()))
+    }
 
     /// Write a FASTA file with the given (name, sequence) pairs.
     fn write_fasta(path: &std::path::Path, sequences: &[(&str, Vec<u8>)]) {
@@ -1256,6 +1108,8 @@ mod tests {
             num_gc_bins,
             filter_te_tandems: false,
             perl_compat: false,
+            print_tables: false,
+            tandem_pieces: None,
         }
     }
 
@@ -1274,7 +1128,7 @@ mod tests {
     ///   bin 0 : start=500, end=1000 (last bin always gets end=1000)
     #[test]
     fn test_single_bin_uniform_gc() {
-        let tmp = std::env::temp_dir().join("garlic_test_single_bin.fa");
+        let tmp = tmp_fasta("garlic_test_single_bin");
         // 20 windows × 100 bp, each window 50 C + 50 A → raw GC = 500
         write_fasta(&tmp, &[("chr1", make_sequence(500, 20, 100))]);
 
@@ -1305,7 +1159,7 @@ mod tests {
     ///   bin 1 : start=500, end=1000
     #[test]
     fn test_two_bins_bimodal_gc() {
-        let tmp = std::env::temp_dir().join("garlic_test_two_bins.fa");
+        let tmp = tmp_fasta("garlic_test_two_bins");
         write_fasta(&tmp, &[
             ("chrAT", make_sequence(0,    10, 100)),   // raw GC = 0
             ("chrGC", make_sequence(1000, 10, 100)),   // raw GC = 1000
@@ -1343,7 +1197,7 @@ mod tests {
     ///   bin 2 : start=750, end=1000
     #[test]
     fn test_three_bins_trimodal_gc() {
-        let tmp = std::env::temp_dir().join("garlic_test_three_bins.fa");
+        let tmp = tmp_fasta("garlic_test_three_bins");
         write_fasta(&tmp, &[
             ("chrAT",  make_sequence(0,    10, 100)),
             ("chrMid", make_sequence(500,  10, 100)),
@@ -1390,7 +1244,7 @@ mod tests {
     ///   bin 4 : start=875, end=1000
     #[test]
     fn test_five_bins_equal_population() {
-        let tmp = std::env::temp_dir().join("garlic_test_five_bins.fa");
+        let tmp = tmp_fasta("garlic_test_five_bins");
         write_fasta(&tmp, &[
             ("chr0",    make_sequence(0,    10, 100)),
             ("chr250",  make_sequence(250,  10, 100)),
@@ -1438,7 +1292,7 @@ mod tests {
     ///   bin 2 : start=625, end=1000
     #[test]
     fn test_max_bins_cap() {
-        let tmp = std::env::temp_dir().join("garlic_test_max_bins.fa");
+        let tmp = tmp_fasta("garlic_test_max_bins");
         write_fasta(&tmp, &[
             ("chr0",    make_sequence(0,    10, 100)),
             ("chr250",  make_sequence(250,  10, 100)),
@@ -1509,7 +1363,7 @@ mod tests {
     /// matrix [ [1, 0], [0, 1] ].
     #[test]
     fn test_gc_trans_separate_chromosomes_diagonal() {
-        let tmp = std::env::temp_dir().join("garlic_test_gc_trans_diag.fa");
+        let tmp = tmp_fasta("garlic_test_gc_trans_diag");
         write_fasta(&tmp, &[
             ("chrAT", make_sequence(0,    10, 100)),
             ("chrGC", make_sequence(1000, 10, 100)),
@@ -1549,7 +1403,7 @@ mod tests {
     /// least one 0 → 1 transition at the boundary.
     #[test]
     fn test_gc_trans_unidirectional_crossing() {
-        let tmp = std::env::temp_dir().join("garlic_test_gc_trans_unidir.fa");
+        let tmp = tmp_fasta("garlic_test_gc_trans_unidir");
         // 15 AT windows then 15 GC windows in a single chromosome.
         // 15 is large enough that the boundary region is well clear of the
         // chromosome edges and smoothing artefacts don't affect the interior.
@@ -1607,7 +1461,7 @@ mod tests {
     /// P(A | prefix="A") must be exactly 1.0 and all other conditionals 0.0.
     #[test]
     fn test_kmer_freq_pure_at_self_loop() {
-        let tmp = std::env::temp_dir().join("garlic_test_kmer_pure_at.fa");
+        let tmp = tmp_fasta("garlic_test_kmer_pure_at");
         write_fasta(&tmp, &[("chrAT", make_sequence(0, 10, 100))]);
 
         let cfg = basic_config(100, 25);
@@ -1633,7 +1487,7 @@ mod tests {
     /// all other conditionals = 0.0.
     #[test]
     fn test_kmer_freq_alternating_ac_dependency() {
-        let tmp = std::env::temp_dir().join("garlic_test_kmer_altac.fa");
+        let tmp = tmp_fasta("garlic_test_kmer_altac");
         write_fasta(&tmp, &[("chrAC", make_alternating_ac(10, 100))]);
 
         let cfg = basic_config(100, 25);
@@ -1679,7 +1533,7 @@ mod tests {
     /// confirming no cross-bin contamination.
     #[test]
     fn test_kmer_freq_bin_isolation() {
-        let tmp = std::env::temp_dir().join("garlic_test_kmer_bisolation.fa");
+        let tmp = tmp_fasta("garlic_test_kmer_bisolation");
         write_fasta(&tmp, &[
             ("chrAT", make_sequence(0,    10, 100)),
             ("chrGC", make_sequence(1000, 10, 100)),
@@ -1734,7 +1588,7 @@ mod tests {
     /// drift the last ten A's escaped the mask and produced AA k-mers.
     #[test]
     fn test_mask_position_ignores_line_breaks() {
-        let tmp = std::env::temp_dir().join("garlic_test_mask_linebreaks.fa");
+        let tmp = tmp_fasta("garlic_test_mask_linebreaks");
         let mut seq = vec![b'A'; 600];
         seq.extend(b"ACGT".repeat(150));
         write_fasta(&tmp, &[("chr1", seq)]);
@@ -1755,6 +1609,39 @@ mod tests {
         assert!((a[1] - 1.0).abs() < 1e-10, "P(C|A) = 1.0 in the ACGT repeat");
     }
 
+    /// CRLF line ends and a `>` inside the header description must not change
+    /// the sequence name, or the mask (looked up by name) silently stops applying.
+    #[test]
+    fn test_mask_applies_with_crlf_and_gt_in_header() {
+        let tmp = tmp_fasta("garlic_test_mask_crlf");
+        let mut content: Vec<u8> = b">chr1\r\n".to_vec();
+        let mut seq = vec![b'A'; 600];
+        seq.extend(b"ACGT".repeat(150));
+        for chunk in seq.chunks(60) {
+            content.extend_from_slice(chunk);
+            content.extend_from_slice(b"\r\n");
+        }
+        content.extend_from_slice(b">chr2 note a>b\r\n");
+        content.extend(vec![b'A'; 600]);
+        content.extend_from_slice(b"\r\n");
+        fs::write(&tmp, &content).unwrap();
+
+        let mut ivs = crate::io::IntervalMap::new();
+        ivs.insert("chr1".to_string(), vec![(0, 600)]);
+        ivs.insert("chr2".to_string(), vec![(0, 600)]);
+        let mut mask = crate::masking::MaskSet::new();
+        mask.add(ivs);
+
+        let mut cfg = basic_config(100, 1);
+        cfg.mask = Some(&mask);
+        let model = SeqModel::model(&tmp, Some(&cfg));
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(model.source_sequence_size, 1800);
+        let a = model.gc_kmer_freq(0, "A").expect("prefix 'A' must be observed");
+        assert_eq!(a[0], 0.0, "P(A|A) must be 0: every A-run is masked");
+    }
+
     /// Models from other format versions (or with no version field, i.e.
     /// rusted-garlic 0.1.x) are refused with a "rebuild" message; current
     /// models round-trip.
@@ -1764,7 +1651,7 @@ mod tests {
         let msg = old.err().expect("unversioned model must be refused").to_string();
         assert!(msg.contains("rebuild"), "unexpected error: {}", msg);
 
-        let tmp = std::env::temp_dir().join("garlic_test_model_version.fa");
+        let tmp = tmp_fasta("garlic_test_model_version");
         write_fasta(&tmp, &[("chr1", make_sequence(500, 20, 100))]);
         let model = SeqModel::model(&tmp, Some(&basic_config(100, 1)));
         let _ = fs::remove_file(&tmp);
@@ -1837,7 +1724,7 @@ mod tests {
     /// sharing the 75% bin.
     #[test]
     fn test_perl_compat_five_levels() {
-        let tmp = std::env::temp_dir().join("garlic_test_perl_compat_bins.fa");
+        let tmp = tmp_fasta("garlic_test_perl_compat_bins");
         write_fasta(&tmp, &[
             ("chr0",    make_sequence(0,    10, 100)),
             ("chr250",  make_sequence(250,  10, 100)),
@@ -1860,7 +1747,7 @@ mod tests {
     /// tail use it); --perl_compat repeats the last full window's GC instead.
     #[test]
     fn test_partial_window() {
-        let tmp = std::env::temp_dir().join("garlic_test_partial_window.fa");
+        let tmp = tmp_fasta("garlic_test_partial_window");
         // chrA: 20 x 50% windows + a 60-bp all-C tail; chrB: 20 x 100% windows.
         let mut a = make_sequence(500, 20, 100);
         a.extend(vec![b'C'; 60]);

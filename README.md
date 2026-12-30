@@ -53,7 +53,7 @@ All dependencies are declared in `Cargo.toml` and fetched automatically by Cargo
 rusted-garlic build --in_seq genome.fa --model genome.model
 ```
 
-This makes a single pass over the FASTA, computes GC content per window (default 1 kb), assigns windows to up to 25 equal-population GC bins, and counts 4-mer frequencies within each bin.  Progress is printed to stderr.
+This reads the FASTA twice: once to compute GC content per window (default 1 kb) and assign windows to up to 25 equal-population GC bins, and once to count 4-mer frequencies within each bin.  A sequence summary and the GC bin table are printed to stdout; progress and warnings go to stderr.
 
 Use `-w`, `-k`, and `-n` to override the defaults:
 
@@ -118,7 +118,7 @@ python3 utils/rm_align_to_tsv.py genome.fa.align.gz > genome.te_annot.tsv
 
 **Preparing the tandem repeat annotation file:**
 
-`--tandem_annot` expects **UCSC TRF BED format** — this is both the masking source and the simulation profile source.  The format requires at minimum 9 tab-separated columns with the literal string `trf` in column 3:
+`--tandem_annot` also reads [ULTRA output](#ultra-output). For TRF, it takes **UCSC TRF BED format** — this is both the masking source and the simulation profile source.  The format requires at minimum 9 tab-separated columns with the literal string `trf` in column 3:
 
 ```
 chrom  start  end  trf  score  period  copies  percent_match  percent_indel  ...  consensus
@@ -204,7 +204,7 @@ The bombardment process:
 2. Evolved TE copies are inserted (lower-cased) until `--te_frac` percent of the sequence is covered.  Each copy is drawn from the per-GC-bin repeat profile, a random fragment of the consensus is taken, and substitutions/indels are applied using the local background k-mer model to bias mutations toward contextually plausible sequences.
 3. Simple/tandem repeats are inserted similarly until `--sim_frac` percent coverage.
 
-If `--te_frac` or `--sim_frac` are omitted the fractions are drawn randomly each run (10–60 % and 0–2 % respectively, matching the Perl defaults).
+If `--te_frac` or `--sim_frac` are omitted the fractions are drawn randomly each run (10–60 % and 0–2 % respectively, following the Perl defaults).
 
 ---
 
@@ -239,6 +239,7 @@ rusted-garlic build --in_seq <FASTA_FILE> --model <MODEL_FILE> [OPTIONS]
 | `--mask_exon` | Mask exon intervals only instead of whole gene bodies (requires exon columns in `--gene_annot`) |
 | `--filter_te_tandems` | Drop tandem repeats fully contained in a TE from the simple-repeat profile (avoids double counting; default keeps them, like GARLIC 1.4) |
 | `--perl_compat` | Reproduce GARLIC 1.4 GC binning and TE bin positions exactly, for comparison with the Perl version (see below) |
+| `--print_tables` | Also print the k-mer and GC-transition tables to stdout, in the layout of the GARLIC 1.4 `.kmer`/`.GCt` data files |
 
 All annotation files use 0-based half-open coordinates.  TEs and tandem repeats that overlap gene regions are excluded from their simulation profiles.  Tandem repeats fully contained within a TE interval are also excluded from the tandem profile.
 
@@ -247,7 +248,7 @@ All annotation files use 0-based half-open coordinates.  TEs and tandem repeats 
 | Flag | Default | Description |
 |---|---|---|
 | `-w, --win_size <INT>` | `1000` | Window size in bp for GC isochore binning |
-| `-k, --kmer_size <INT>` | `4` | k-mer size for the Markov base-frequency model |
+| `-k, --kmer_size <INT>` | `4` | k-mer size for the Markov base-frequency model (1–10; memory and model size grow fourfold per step) |
 | `-n, --num_gc_bins <INT>` | `25` | Maximum number of GC isochore bins |
 
 ### `emit` subcommand
@@ -580,7 +581,7 @@ All annotation files use 0-based half-open coordinates and may be plain or gzip-
 
 ### Tandem repeat annotation format (`--tandem_annot`)
 
-`--tandem_annot` accepts **UCSC TRF BED format**.  This file is used for both masking (columns 0–2 only) and building the tandem repeat simulation profile (columns 0–2 + 3–last).  At minimum 9 whitespace-delimited fields are required; the literal string `trf` must appear in column 3:
+`--tandem_annot` accepts **UCSC TRF BED format** and [ULTRA output](#ultra-output).  This file is used for both masking (columns 0–2 only) and building the tandem repeat simulation profile (columns 0–2 + 3–last).  At minimum 9 whitespace-delimited fields are required; the literal string `trf` must appear in column 3:
 
 | Col | Name | Description |
 |---|---|---|
@@ -599,6 +600,57 @@ All annotation files use 0-based half-open coordinates and may be plain or gzip-
 > If the file has fewer than 9 columns or column 3 is not `trf`, every line will be skipped for profiling (a warning is issued).  Masking still works from columns 0–2.
 
 UCSC TRF track downloads are already in this format and require no conversion.
+
+#### ULTRA output
+
+`--tandem_annot` reads the output of [ultra-rs](https://github.com/TravisWheelerLab/ultra-rs) (`ultra` and `ultrafast`) directly; the format is detected from the first line, and `.gz` files are accepted.
+
+| ULTRA output | Masking | Imitated repeats | Scrambled pieces |
+|---|---|---|---|
+| `--bpaf` (recommended) | yes | yes, one unit per sub-repeat | yes |
+| `--tsv -c` or `--json -c` | yes | yes, one unit per call | yes |
+| `--tsv` or `--json` without `-c` | yes | no (no divergence figures) | yes |
+| `--bed` | yes | no | yes (period = consensus length) |
+
+**Use `--bpaf` for imitations.** A call that ULTRA splits into sub-repeats holds more than one unit, but TSV and JSON give one consensus and one set of counts for all of it (on human chr22, 12% of calls, with 24% apparent substitutions against 9% per sub-repeat). BPAF holds each sub-repeat aligned to its own unit; `build` counts divergence from those alignments against `--in_seq`, which must be the FASTA ULTRA ran on. Unresolved unit positions are filled from another sub-repeat of the call, else from the genome; neighbouring sub-repeats with rotations of one unit are joined; records no longer than one unit are dropped.
+
+```bash
+ultra -p 12 --bpaf -t 16 -o genome.bpaf genome.fa
+rusted-garlic build --in_seq genome.fa --model genome.model --tandem_annot genome.bpaf
+```
+
+**Set `--sim_frac` when the amount of repeat matters, as in a benchmark.** Without it, imitations get a random amount between 0 and 2% for each sequence (GARLIC 1.4 is similar: it draws 0 or 1% once per run), which on human is at most about half the real share (3.9%). Scrambled pieces (below) default to the source genome's own share instead.
+
+```bash
+rusted-garlic emit --model genome.model --sim_frac 3.9 --out_seq artificial.fa --seq_size 250m
+```
+
+For TSV and JSON, divergence is substitutions / length, the indel rate (insertions + deletions) / length and the copy number length / period. Calls without an A/C/G/T consensus (period above `--max_consensus`, unresolved positions) are not imitated. All calls are kept: the TRF rule for redundant records is not applied.
+
+```bash
+ultra -p 12 -c --tsv -t 16 -o genome.ultra.tsv genome.fa
+rusted-garlic build --in_seq genome.fa --model genome.model --tandem_annot genome.ultra.tsv
+```
+
+### Scrambled tandem repeats
+
+By default `emit` *imitates* tandem repeats: it writes a unit out several times and mutates it. As an alternative it can insert the genome's **real** tandem repeats, each with some of its real surroundings, after scrambling them:
+
+```bash
+ultra -p 12 --tsv -t 16 -o genome.ultra.tsv genome.fa     # no score limit
+rusted-garlic build --in_seq genome.fa --model genome.model \
+    --tandem_annot genome.ultra.tsv --tandem_pieces genome.pieces.gz
+rusted-garlic emit --model genome.model --tandem_pieces genome.pieces.gz \
+    --out_seq artificial.fa --out_bed artificial.bed --seq_size 250m
+```
+
+`build` joins calls up to `--join_gap` (20) bases apart into a *stretch*, adds up to `--piece_flank` (60) bases on each side, and shuffles the stretch keeping the count of every word of period+1 letters (3 to 7) and each flank keeping every 3-letter word. Stretches over 60 bases are shuffled in blocks of about 45. Words are shortened where `--max_real` (25) real bases would otherwise stay in a row, pure repeats of units up to 7 bases excepted. The model itself is unchanged.
+
+`emit` draws pieces at random, without replacement until all are used, and writes each over the background with its stretch starting in a window of its GC class (taken from the neighbouring windows that are not mostly tandem repeat). It stops when the stretches, flanks not counted, make up `--sim_frac` percent of the sequence; the default is their share of the non-N source genome. Stretches are soft-masked, flanks are not. Each BED line covers the whole piece and has five more columns: left flank length, right flank length, and the source sequence, start and end of the stretch.
+
+**Real sequence remains in some pieces.** A block that is a clean repeat (90% of bases equal the base one period back), or that lies mostly under `--scramble_mask`, is shuffled once and then left alone, so it can keep its real pattern of mismatches. On human chr22 this leaves a run of 25 real bases in about 18% of pieces. That suits a benchmark that hard-masks strong repeats before searching; pass the intervals it masks as `--scramble_mask`.
+
+Other options: `--max_pieces` keeps a random subset (a 250 Mb human sequence uses about 220,000 pieces) and `--scramble_seed` changes the scramble. `--tandem_pieces` cannot be combined with `--perl_compat`. The method and the evidence for its settings (human only) come from a benchmark-calibration study in the Dfam thresholding work.
 
 ### Gene annotation format (`--gene_annot`)
 
@@ -695,11 +747,10 @@ src/
   io/
     mod.rs         IntervalMap type, sort_and_merge helper
     fasta.rs       Streaming FASTA iterator (plain + gz)
-    repeats.rs     12-column repeat TSV parser
-    bed.rs         Tandem repeat (TRF BED) and gene annotation parsers
+    bed.rs         Gene annotation parser
 ```
 
-The build pipeline is three sequential passes over the input FASTA:
+The build pipeline is two passes over the input FASTA followed by one over the annotation files:
 
 1. **Pass 1** — raw GC content per `win_size` window → GC bin assignments (up to `num_gc_bins` bins), window counts, transition counts
 2. **Pass 2** — masked k-mer counting per GC bin (`kmer_size`-mer Markov model)
@@ -817,6 +868,26 @@ smooths window GC and inflates its autocorrelation, most visibly on small inputs
 
 Ties in the k-mer acceptance test follow GARLIC 1.4's rule in both modes; a stricter rule
 was tested and fit real repeat 4-mers worse.
+
+#### 6. Imitated tandem repeats
+
+Four differences, all dropped by `--perl_compat` (the first two at `emit`, the last two at `build`):
+
+- **Divergence is reached.** GARLIC 1.4 accepts a substitution or deletion only if it does not make the local k-mers less likely. Inside a tandem repeat that rejects so many that imitations come out too clean. They are now applied without the test (insertions are still tested).
+- **Records are drawn first.** A repeat is drawn uniformly from all profiled ones, then placed in a window of its GC bin, so each GC bin gets repeats in proportion to how many it holds. GARLIC 1.4 draws the position first.
+- **GC bin from the surroundings.** A repeat's bin is taken from the nearest window on each side that is less than half tandem repeat. GARLIC 1.4 takes the window the repeat starts in, which a long array fills with itself.
+- **Touching records are kept** (TRF input). A record is redundant when it overlaps the previous one by at least half of the shorter; GARLIC 1.4 also drops one that only touches or clips it.
+
+Measured on human chr22 by running ULTRA again on emitted sequence (30 Mb, repeats at the real share, `--tandem_annot` from ULTRA):
+
+| | ULTRA score, median / 90th percentile | substitutions | 5-mer divergence from real repeats (bits) |
+|---|---|---|---|
+| real chr22 | 11.0 / 29.9 | 18.1% | |
+| before, TSV input | 20.4 / 50.6 | 12.4% | 0.060 |
+| now, TSV input | 13.1 / 30.5 | 18.6% | 0.019 |
+| now, BPAF input | 13.5 / 31.7 | 17.6% | 0.014 |
+
+ULTRA finds less repeat in the imitations than in the real sequence (3.8% of bases against 4.5% with BPAF input), probably because the most divergent copies fall below what it can detect.
 
 ### Features in `rusted-garlic` not present in Perl GARLIC
 

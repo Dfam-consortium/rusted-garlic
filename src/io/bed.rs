@@ -1,17 +1,8 @@
-/// Parsers for BED-like annotation files used in masking and profiling filters.
+/// Parser for the gene annotation file used in masking and as a profiling filter.
 use std::io::BufRead;
 use std::path::Path;
 
 use super::IntervalMap;
-
-/// Parse a BED-like annotation file with chrom/start/end in the first three columns.
-/// Used for tandem repeat annotations or any interval-only source.
-/// Additional columns are ignored.  Files may be tab- or whitespace-delimited.
-/// Comment lines (`#`) and lines with fewer than 3 fields are skipped.
-/// Coordinates must already be 0-based half-open.
-pub fn parse_annot3(path: impl AsRef<Path>) -> IntervalMap {
-    parse_bed_columns(path, 0, 1, 2)
-}
 
 /// Parse a gene annotation file and return two interval maps:
 ///   (gene_body_intervals, exon_intervals)
@@ -75,47 +66,4 @@ pub fn parse_gene_annot(path: impl AsRef<Path>) -> (IntervalMap, IntervalMap) {
     super::sort_and_merge(&mut bodies);
     super::sort_and_merge(&mut exons);
     (bodies, exons)
-}
-
-/// General BED-column reader.
-fn parse_bed_columns(
-    path: impl AsRef<Path>,
-    id_col: usize,
-    start_col: usize,
-    end_col: usize,
-) -> IntervalMap {
-    let reader = super::open_reader(path.as_ref());
-    let mut map: IntervalMap = IntervalMap::new();
-    let min_cols = id_col.max(start_col).max(end_col) + 1;
-
-    for line in reader.lines() {
-        let line = line.expect("Read error in BED file");
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-
-        let fields: Vec<&str> = trimmed.split_ascii_whitespace().collect();
-        if fields.len() < min_cols {
-            continue;
-        }
-
-        let seq_id = fields[id_col].to_string();
-        let start: u32 = match fields[start_col].parse() {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let end: u32 = match fields[end_col].parse() {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if end <= start {
-            continue;
-        }
-
-        map.entry(seq_id).or_default().push((start, end));
-    }
-
-    super::sort_and_merge(&mut map);
-    map
 }

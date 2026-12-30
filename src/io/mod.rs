@@ -1,6 +1,7 @@
 pub mod bed;
+pub mod bpaf;
 pub mod fasta;
-pub mod repeats;
+pub mod tandem;
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
@@ -50,17 +51,22 @@ pub fn open_raw(path: impl AsRef<Path>) -> (Box<dyn Read>, usize) {
 /// Sort and merge overlapping intervals within each chromosome of an IntervalMap.
 pub fn sort_and_merge(map: &mut IntervalMap) {
     for intervals in map.values_mut() {
-        intervals.sort_unstable_by_key(|&(s, _)| s);
-        let mut merged: Vec<(u32, u32)> = Vec::new();
-        for &(s, e) in intervals.iter() {
-            if let Some(last) = merged.last_mut() {
-                if s <= last.1 {
-                    last.1 = last.1.max(e);
-                    continue;
-                }
-            }
-            merged.push((s, e));
-        }
-        *intervals = merged;
+        sort_and_merge_intervals(intervals);
     }
+}
+
+/// Sort one interval list by start and merge overlapping or abutting intervals.
+pub fn sort_and_merge_intervals(intervals: &mut Vec<(u32, u32)>) {
+    intervals.sort_unstable_by_key(|&(s, _)| s);
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(intervals.len());
+    for &(s, e) in intervals.iter() {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    *intervals = merged;
 }

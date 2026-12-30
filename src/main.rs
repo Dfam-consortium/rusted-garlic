@@ -4,6 +4,7 @@ pub mod evolve;
 pub mod io;
 pub mod masking;
 pub mod repeat_model;
+pub mod scrambled;
 pub mod seq_model;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -13,7 +14,7 @@ use rand::{rngs::StdRng, SeedableRng};
 use seq_model::{EmitConfig, ModelConfig, SeqModel};
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------
 // Top-level CLI
@@ -103,10 +104,41 @@ struct BuildArgs {
     #[arg(long = "te_annot", value_name = "TSV_FILE")]
     te_annot: Option<PathBuf>,
 
-    /// Tandem/simple repeat annotation TSV for masking
-    ///   Format: chrom, start, end  [additional columns ignored]  (0-based half-open)
+    /// Tandem/simple repeat annotations for masking and profiling: UCSC TRF BED,
+    /// or ULTRA BPAF (recommended), TSV, JSON or BED (detected; .gz accepted except BPAF).  A file of only
+    /// chrom, start, end masks without profiling
     #[arg(long = "tandem_annot", value_name = "TSV_FILE")]
     tandem_annot: Option<PathBuf>,
+
+    /// Also write the genome's tandem repeats, scrambled, to this file (".gz"
+    /// compresses), for `emit --tandem_pieces`.  Needs --tandem_annot
+    #[arg(long = "tandem_pieces", value_name = "PIECES_FILE", requires = "tandem_annot")]
+    tandem_pieces: Option<PathBuf>,
+
+    /// Intervals (ULTRA output or BED) the user's benchmark masks out: tandem
+    /// blocks mostly inside them are shuffled once and left alone
+    #[arg(long = "scramble_mask", value_name = "FILE", requires = "tandem_pieces")]
+    scramble_mask: Option<PathBuf>,
+
+    /// Join tandem calls up to this many bases apart into one piece
+    #[arg(long = "join_gap", value_name = "BP", default_value = "20", requires = "tandem_pieces")]
+    join_gap: u32,
+
+    /// Real bases kept (and scrambled) on each side of a tandem repeat
+    #[arg(long = "piece_flank", value_name = "BP", default_value = "60", requires = "tandem_pieces")]
+    piece_flank: usize,
+
+    /// Scramble until no run of this many real bases is left (pure repeats excepted)
+    #[arg(long = "max_real", value_name = "BP", default_value = "25", requires = "tandem_pieces")]
+    max_real: usize,
+
+    /// Keep only a random subset of this many pieces [default: all]
+    #[arg(long = "max_pieces", value_name = "INT", requires = "tandem_pieces")]
+    max_pieces: Option<usize>,
+
+    /// Random seed of the scrambling
+    #[arg(long = "scramble_seed", value_name = "INT", default_value = "1", requires = "tandem_pieces")]
+    scramble_seed: u64,
 
     /// Gene annotation TSV for masking and profiling filter
     ///   Format: chrom, txStart, txEnd [, name, strand, exonStarts, exonEnds]
@@ -130,11 +162,16 @@ struct BuildArgs {
     #[arg(long = "perl_compat", alias = "perl-compat")]
     perl_compat: bool,
 
+    /// Also print the k-mer and GC-transition tables to stdout, in the layout
+    /// of the GARLIC 1.4 `.kmer`/`.GCt` data files
+    #[arg(long = "print_tables")]
+    print_tables: bool,
+
     /// Window size in bp for GC isochore binning
     #[arg(short = 'w', long = "win_size", value_name = "INT", default_value = "1000")]
     win_size: usize,
 
-    /// K-mer size for base frequency modelling
+    /// K-mer size for base frequency modelling (1-10)
     #[arg(short = 'k', long = "kmer_size", value_name = "INT", default_value = "4")]
     kmer_size: usize,
 
@@ -209,9 +246,15 @@ struct EmitArgs {
     #[arg(long = "te_cons", value_name = "FASTA_FILE")]
     te_cons: Option<PathBuf>,
 
-    /// Target simple-repeat fraction 0-100 [default: random 0-2 per sequence]
+    /// Target simple-repeat fraction 0-100 [default: random 0-2 per sequence;
+    /// with --tandem_pieces, the source genome's share]
     #[arg(long = "sim_frac", value_name = "PERCENT")]
     sim_frac: Option<f64>,
+
+    /// Insert the scrambled real tandem repeats of this file (from `build
+    /// --tandem_pieces` with the same model) instead of imitated ones
+    #[arg(long = "tandem_pieces", value_name = "PIECES_FILE", conflicts_with = "perl_compat")]
+    tandem_pieces: Option<PathBuf>,
 
     // ---- External feature insertion -----------------------------------------
 
@@ -352,6 +395,16 @@ fn die(msg: &str) -> ! {
 // ---------------------------------------------------------------------------
 
 fn run_build(args: BuildArgs) {
+    if args.kmer_size < 1 || args.kmer_size > seq_model::MAX_KMER_SIZE {
+        die(&format!("--kmer_size must be between 1 and {}", seq_model::MAX_KMER_SIZE));
+    }
+    if args.win_size < args.kmer_size {
+        die("--win_size must be at least --kmer_size");
+    }
+    if args.num_gc_bins < 1 {
+        die("--num_gc_bins must be at least 1");
+    }
+
     // Load gene annotation separately so we can split masking from profiling filter.
     let (gene_body_ivs, exon_ivs) = if let Some(path) = &args.gene_annot {
         info!("Loading gene annotations from {:?}...", path);
@@ -377,15 +430,34 @@ fn run_build(args: BuildArgs) {
         gene_body_ivs
     };
 
-    let mask = build_mask(
-        args.te_annot.as_deref(),
-        args.tandem_annot.as_deref(),
-        if gene_mask_ivs.is_empty() { None } else { Some(gene_mask_ivs.clone()) },
-    );
+    // Genes are masked here; TE and tandem repeat intervals are added to the
+    // mask by the model build, which reads each of those files once.
+    let gene_mask = if gene_mask_ivs.is_empty() {
+        None
+    } else {
+        let mut mask = MaskSet::new();
+        mask.add(gene_mask_ivs.clone());
+        Some(mask)
+    };
     let gene_filter = if gene_mask_ivs.is_empty() { None } else { Some(&gene_mask_ivs) };
 
+    let pieces = args.tandem_pieces.clone().map(|out| {
+        if args.max_real < 8 {
+            die("--max_real must be at least 8");
+        }
+        scrambled::PieceConfig {
+            join_gap: args.join_gap,
+            flank: args.piece_flank,
+            max_real: args.max_real,
+            max_pieces: args.max_pieces,
+            mask: args.scramble_mask.clone(),
+            seed: args.scramble_seed,
+            ..scrambled::PieceConfig::new(out)
+        }
+    });
+
     let config = ModelConfig {
-        mask: mask.as_ref(),
+        mask: gene_mask.as_ref(),
         te_annot_file: args.te_annot.as_deref(),
         tandem_annot_file: args.tandem_annot.as_deref(),
         gene_filter,
@@ -394,6 +466,8 @@ fn run_build(args: BuildArgs) {
         num_gc_bins: args.num_gc_bins,
         filter_te_tandems: args.filter_te_tandems,
         perl_compat: args.perl_compat,
+        print_tables: args.print_tables,
+        tandem_pieces: pieces.as_ref(),
     };
 
     info!("Building model from {:?}...", args.in_seq);
@@ -472,6 +546,16 @@ fn run_emit(args: EmitArgs) {
         map
     });
 
+    let deck = args.tandem_pieces.as_deref().map(|path| {
+        info!("Loading scrambled tandem repeats from {:?}...", path);
+        let deck = scrambled::PieceDeck::load(path).unwrap_or_else(|e| die(&e));
+        if deck.gc_ranges != model.gc_ranges_key() || deck.win_size != model.win_size {
+            die("--tandem_pieces was not built with this model (GC classes differ)");
+        }
+        info!("  {} pieces loaded", deck.len());
+        std::cell::RefCell::new(deck)
+    });
+
     let emit_cfg = EmitConfig {
         consensus: consensus_map.as_ref(),
         te_frac: args.te_frac,
@@ -479,6 +563,7 @@ fn run_emit(args: EmitArgs) {
         soft_mask: !args.no_soft_mask,
         perl_compat: args.perl_compat,
         cpg_rate: args.cpg_rate,
+        tandem_pieces: deck.as_ref(),
     };
 
     // --- Open output files --------------------------------------------------
@@ -518,8 +603,8 @@ fn run_emit(args: EmitArgs) {
             for rec in &records {
                 writeln!(
                     bw,
-                    "{}\t{}\t{}\t{}\t{}\t{}",
-                    seq_name, rec.start, rec.end, rec.name, rec.family, rec.strand
+                    "{}\t{}\t{}\t{}\t{}\t{}{}",
+                    seq_name, rec.start, rec.end, rec.name, rec.family, rec.strand, rec.extra
                 )
                 .expect("Write error");
             }
@@ -628,53 +713,4 @@ fn run_complexity(args: ComplexityArgs) {
         }
         info!("  done.");
     }
-}
-
-// ---------------------------------------------------------------------------
-// build_mask helper
-// ---------------------------------------------------------------------------
-
-/// Load annotation files into a MaskSet.  Returns None when no files were provided.
-/// Gene intervals are passed in pre-parsed (already split into body vs exon by the caller).
-fn build_mask(
-    te_annot: Option<&Path>,
-    tandem_annot: Option<&Path>,
-    gene_intervals: Option<io::IntervalMap>,
-) -> Option<MaskSet> {
-    if te_annot.is_none() && tandem_annot.is_none() && gene_intervals.is_none() {
-        return None;
-    }
-    let mut mask = MaskSet::new();
-
-    if let Some(path) = te_annot {
-        info!("Loading TE annotations from {:?}...", path);
-        let intervals = io::repeats::parse(path);
-        info!(
-            "  {} masked intervals loaded",
-            intervals.values().map(|v| v.len()).sum::<usize>()
-        );
-        mask.add(intervals);
-    }
-    if let Some(path) = tandem_annot {
-        info!("Loading tandem repeat annotations from {:?}...", path);
-        let intervals = io::bed::parse_annot3(path);
-        info!(
-            "  {} masked intervals loaded",
-            intervals.values().map(|v| v.len()).sum::<usize>()
-        );
-        mask.add(intervals);
-    }
-    if let Some(intervals) = gene_intervals {
-        info!(
-            "  {} gene intervals added to mask",
-            intervals.values().map(|v| v.len()).sum::<usize>()
-        );
-        mask.add(intervals);
-    }
-
-    info!(
-        "Total mask: {} intervals across all sequences",
-        mask.interval_count()
-    );
-    Some(mask)
 }
